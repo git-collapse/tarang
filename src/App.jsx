@@ -27,6 +27,8 @@ export default function App() {
   const [receivedFiles, setReceivedFiles] = useState([]);
   const [syncedText, setSyncedText] = useState('');
   const [messages, setMessages] = useState([]);
+  const [incomingNotification, setIncomingNotification] = useState(null);
+  const notificationTimerRef = useRef(null);
   const [isQRModalOpen, setIsQRModalOpen] = useState(false);
   const [networkInfo, setNetworkInfo] = useState({ primaryIp: window.location.hostname, port: window.location.port || 3000 });
 
@@ -346,7 +348,15 @@ export default function App() {
       if (!json) return;
       try {
         const obj = JSON.parse(json);
-        setMessages((prev) => [...prev, { ...obj, isMe: false }]);
+        const receivedMsg = { ...obj, isMe: false };
+        setMessages((prev) => [...prev, receivedMsg]);
+        setIncomingNotification(receivedMsg);
+        if (notificationTimerRef.current) {
+          clearTimeout(notificationTimerRef.current);
+        }
+        notificationTimerRef.current = setTimeout(() => {
+          setIncomingNotification((curr) => (curr?.id === receivedMsg.id ? null : curr));
+        }, 9000);
       } catch {
         /* wrong key / PIN mismatch — drop */
       }
@@ -411,6 +421,7 @@ export default function App() {
     setReceivedFiles([]);
     setSyncedText('');
     setMessages([]);
+    setIncomingNotification(null);
     setIsDirectP2P(false);
     setConnectionMode('idle');
     setLocalStream(null);
@@ -520,11 +531,13 @@ export default function App() {
   };
 
   // Real-time Text Messaging & Snippet sending (payload end-to-end encrypted)
-  const handleSendMessage = async (text) => {
+  const handleSendMessage = async (text, metadata = {}) => {
     if (!text || !roomCode) return;
     const msgObj = {
       id: `${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,
       text,
+      type: metadata.type || 'text',
+      ...(metadata.source ? { source: metadata.source } : {}),
       senderId: socket?.id,
       senderName: deviceInfo?.deviceName || 'Device',
       timestamp: Date.now(),
@@ -602,6 +615,8 @@ export default function App() {
             onTextChange={handleTextChange}
             messages={messages}
             onSendMessage={handleSendMessage}
+            incomingNotification={incomingNotification}
+            onDismissNotification={() => setIncomingNotification(null)}
             isDirectP2P={isDirectP2P}
             connectionMode={connectionMode}
             isPinProtected={!!roomPin}

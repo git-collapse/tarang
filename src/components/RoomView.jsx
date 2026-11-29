@@ -2,11 +2,12 @@ import React, { useState, useRef, useEffect } from 'react';
 import {
   QrCode, Copy, Check, LogOut, Laptop, Smartphone, UploadCloud,
   File, Folder, Image as ImageIcon, MessageSquare, Download, Archive,
-  X, ExternalLink, RefreshCw, Send, ClipboardPaste, FileText, CheckCircle2,
+  X, ExternalLink, RefreshCw, Send, ScanText,
   Video, VideoOff, Mic, MicOff, ScreenShare, PhoneOff, Zap, Cloud, Loader2, Lock
 } from 'lucide-react';
 import { formatBytes, formatSpeed, formatTimeRemaining } from '../utils/device';
 import { triggerDownload } from '../utils/zip';
+import PhotoToTextPanel from './PhotoToTextPanel';
 
 // Binds a MediaStream to a <video> element (streams can't be passed via src)
 function VideoTile({ stream, muted = false, mirror = false, label }) {
@@ -62,6 +63,8 @@ export default function RoomView({
   onTextChange,
   messages = [],
   onSendMessage,
+  incomingNotification = null,
+  onDismissNotification,
   isDirectP2P,
   connectionMode = 'idle',
   isPinProtected = false,
@@ -97,7 +100,11 @@ export default function RoomView({
   // Message input state
   const [messageInput, setMessageInput] = useState('');
   const [textMode, setTextMode] = useState('scratchpad'); // default to 'scratchpad' (Live Synced Notepad)
+  const [showOcrPanel, setShowOcrPanel] = useState(false);
+  const [actionToast, setActionToast] = useState(null);
+  const [copiedNotifId, setCopiedNotifId] = useState(null);
   const messagesEndRef = useRef(null);
+  const actionToastTimerRef = useRef(null);
 
   const fileInputRef = useRef(null);
   const folderInputRef = useRef(null);
@@ -138,6 +145,36 @@ export default function RoomView({
     onSendMessage(trimmed);
     setMessageInput('');
   };
+
+  const handleSendOcrText = (text) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    onSendMessage(trimmed, { source: 'ocr', type: 'text' });
+    setShowOcrPanel(false);
+    setActiveTab('text');
+    setTextMode('chat');
+
+    if (actionToastTimerRef.current) {
+      clearTimeout(actionToastTimerRef.current);
+    }
+    setActionToast('Extracted text sent to room');
+    actionToastTimerRef.current = setTimeout(() => {
+      setActionToast(null);
+    }, 3000);
+  };
+
+  const handleDownloadMessageTxt = (msg) => {
+    const stamp = new Date(msg.timestamp || Date.now())
+      .toISOString()
+      .slice(0, 19)
+      .replace(/[:T]/g, '-');
+    const prefix = msg.source === 'ocr' ? 'ocr-text' : 'message';
+    const blob = new Blob([msg.text], { type: 'text/plain;charset=utf-8' });
+    triggerDownload(blob, `${prefix}-${stamp}.txt`);
+  };
+
+  const showIncomingBanner =
+    incomingNotification && !(activeTab === 'text' && textMode === 'chat');
 
   const handleQuickPaste = async () => {
     try {
@@ -421,6 +458,88 @@ export default function RoomView({
         )}
       </div>
 
+      {/* Toast Feedback & Incoming OCR / Message Banner */}
+      {(actionToast || showIncomingBanner) && (
+        <div className="mb-4 space-y-2 animate-in fade-in duration-150">
+          {actionToast && (
+            <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200/80 dark:border-emerald-900/60 text-xs text-emerald-800 dark:text-emerald-300">
+              <span className="flex items-center gap-2 font-medium">
+                <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                <span>{actionToast}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setActionToast(null)}
+                className="p-0.5 rounded hover:bg-emerald-200/50 dark:hover:bg-emerald-900/50"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {showIncomingBanner && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-white/95 dark:bg-zinc-900/95 border border-zinc-200 dark:border-zinc-700 shadow-sm text-xs">
+              <div className="flex items-center gap-2 min-w-0 flex-1">
+                {incomingNotification.source === 'ocr' ? (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-medium bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 border border-emerald-200/60 dark:border-emerald-800/60 shrink-0">
+                    <ScanText className="w-3 h-3" />
+                    <span>Extracted from photo</span>
+                  </span>
+                ) : (
+                  <MessageSquare className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                )}
+                <span className="truncate text-zinc-700 dark:text-zinc-200 font-medium">
+                  {incomingNotification.text}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard.writeText(incomingNotification.text);
+                    setCopiedNotifId(incomingNotification.id);
+                    setTimeout(() => setCopiedNotifId(null), 2000);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-zinc-800 dark:text-zinc-200 font-medium flex items-center gap-1 transition-colors"
+                >
+                  {copiedNotifId === incomingNotification.id ? (
+                    <>
+                      <Check className="w-3 h-3 text-emerald-500" />
+                      <span>Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3 h-3" />
+                      <span>Copy</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('text');
+                    setTextMode('chat');
+                    onDismissNotification?.();
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 font-medium hover:opacity-90 transition-opacity"
+                >
+                  View
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDismissNotification?.()}
+                  className="p-1 rounded-lg text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                  title="Dismiss"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Minimal Tabs Navigation */}
       <div className="flex items-center gap-1 mb-4 border-b border-zinc-200 dark:border-zinc-800 pb-2">
         <button
@@ -494,28 +613,46 @@ export default function RoomView({
       {activeTab === 'text' && (
         <div className="bg-white/90 dark:bg-zinc-900/90 backdrop-blur-xl border border-zinc-200/80 dark:border-zinc-800/80 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
           
-          {/* Header & Sub-mode toggle: Chat vs Live Notepad */}
-          <div className="flex items-center justify-between border-b border-zinc-100 dark:border-zinc-800/60 pb-3">
-            <div className="flex items-center gap-1.5 p-1 bg-zinc-100 dark:bg-zinc-800/60 rounded-xl text-xs">
+          {/* Header & Sub-mode toggle: Chat vs Live Notepad + Photo-to-Text */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-100 dark:border-zinc-800/60 pb-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex items-center gap-1.5 p-1 bg-zinc-100 dark:bg-zinc-800/60 rounded-xl text-xs">
+                <button
+                  onClick={() => setTextMode('scratchpad')}
+                  className={`px-3 py-1 rounded-lg font-medium transition-all ${
+                    textMode === 'scratchpad'
+                      ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-xs'
+                      : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+                  }`}
+                >
+                  Live Synced Notepad
+                </button>
+                <button
+                  onClick={() => setTextMode('chat')}
+                  className={`px-3 py-1 rounded-lg font-medium transition-all flex items-center gap-1.5 ${
+                    textMode === 'chat'
+                      ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-xs'
+                      : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+                  }`}
+                >
+                  <span>Instant Messages</span>
+                  {showIncomingBanner && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                  )}
+                </button>
+              </div>
+
               <button
-                onClick={() => setTextMode('scratchpad')}
-                className={`px-3 py-1 rounded-lg font-medium transition-all ${
-                  textMode === 'scratchpad'
-                    ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-xs'
-                    : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+                type="button"
+                onClick={() => setShowOcrPanel((prev) => !prev)}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors ${
+                  showOcrPanel
+                    ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-zinc-100 dark:text-zinc-900 dark:border-zinc-100'
+                    : 'bg-zinc-100/80 hover:bg-zinc-200/80 dark:bg-zinc-800/80 dark:hover:bg-zinc-700/80 text-zinc-700 dark:text-zinc-200 border-zinc-200/70 dark:border-zinc-700/70'
                 }`}
               >
-                Live Synced Notepad
-              </button>
-              <button
-                onClick={() => setTextMode('chat')}
-                className={`px-3 py-1 rounded-lg font-medium transition-all ${
-                  textMode === 'chat'
-                    ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-xs'
-                    : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
-                }`}
-              >
-                Instant Messages
+                <ScanText className="w-3.5 h-3.5" />
+                <span>Scan Text</span>
               </button>
             </div>
 
@@ -534,6 +671,14 @@ export default function RoomView({
             )}
           </div>
 
+          {/* Photo-to-Text (OCR) Sender Panel */}
+          {showOcrPanel && (
+            <PhotoToTextPanel
+              onSendText={handleSendOcrText}
+              onClose={() => setShowOcrPanel(false)}
+            />
+          )}
+
           {/* Sub-mode A: Instant Messages / Snippets Feed */}
           {textMode === 'chat' && (
             <div className="space-y-4">
@@ -548,21 +693,28 @@ export default function RoomView({
                 ) : (
                   messages.map((msg) => {
                     const isMe = msg.senderId === deviceInfo?.id || msg.isMe;
+                    const isOcr = msg.source === 'ocr';
                     return (
                       <div
                         key={msg.id}
                         className={`flex flex-col ${isMe ? 'items-end' : 'items-start'} group`}
                       >
-                        <div className="flex items-center gap-2 mb-1 px-1">
+                        <div className="flex flex-wrap items-center gap-2 mb-1 px-1">
                           <span className="text-[10px] text-zinc-400">
                             {isMe ? 'You' : msg.senderName || 'Peer'}
                           </span>
                           <span className="text-[9px] text-zinc-400">
                             {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                           </span>
+                          {isOcr && (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-400 border border-emerald-200/60 dark:border-emerald-800/50">
+                              <ScanText className="w-2.5 h-2.5" />
+                              <span>Extracted from photo</span>
+                            </span>
+                          )}
                         </div>
 
-                        <div className="flex items-center gap-1.5 max-w-[85%] sm:max-w-[75%]">
+                        <div className={`flex flex-col ${isMe ? 'items-end' : 'items-start'} gap-1 max-w-[90%] sm:max-w-[78%]`}>
                           <div
                             className={`p-3 rounded-2xl text-xs sm:text-sm leading-relaxed whitespace-pre-wrap break-words ${
                               isMe
@@ -573,18 +725,37 @@ export default function RoomView({
                             {renderMessageContent(msg.text)}
                           </div>
 
-                          {/* Quick Copy Button on message */}
-                          <button
-                            onClick={() => handleCopyMessage(msg.text, msg.id)}
-                            title="Copy text"
-                            className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 opacity-60 group-hover:opacity-100 transition-opacity"
-                          >
-                            {copiedMsgId === msg.id ? (
-                              <Check className="w-3.5 h-3.5 text-emerald-500" />
-                            ) : (
-                              <Copy className="w-3.5 h-3.5" />
-                            )}
-                          </button>
+                          {/* Copy & Download (.txt) Actions */}
+                          <div className="flex items-center gap-1 px-1">
+                            <button
+                              type="button"
+                              onClick={() => handleCopyMessage(msg.text, msg.id)}
+                              title="Copy to clipboard"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+                            >
+                              {copiedMsgId === msg.id ? (
+                                <>
+                                  <Check className="w-3 h-3 text-emerald-500" />
+                                  <span className="text-emerald-600 dark:text-emerald-400">Copied</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3" />
+                                  <span>Copy</span>
+                                </>
+                              )}
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadMessageTxt(msg)}
+                              title="Download as .txt"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+                            >
+                              <Download className="w-3 h-3" />
+                              <span>.txt</span>
+                            </button>
+                          </div>
                         </div>
                       </div>
                     );
@@ -613,6 +784,20 @@ export default function RoomView({
                     </button>
                   )}
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => setShowOcrPanel((prev) => !prev)}
+                  title="Photo to Text (OCR)"
+                  className={`h-11 px-3 rounded-xl border text-xs sm:text-sm font-medium transition-colors flex items-center gap-1.5 shrink-0 ${
+                    showOcrPanel
+                      ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-zinc-100 dark:text-zinc-900 dark:border-zinc-100'
+                      : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                  }`}
+                >
+                  <ScanText className="w-4 h-4" />
+                  <span className="hidden sm:inline">Scan</span>
+                </button>
 
                 <button
                   type="submit"
