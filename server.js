@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import http from 'http';
 import { Server } from 'socket.io';
@@ -5,6 +6,7 @@ import cors from 'cors';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { handleConvert } from './server/convertMiddleware.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -12,8 +14,9 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const server = http.createServer(app);
 
+app.set('trust proxy', 1);
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '100kb' }));
 
 // Socket.IO configuration
 const io = new Server(server, {
@@ -84,6 +87,9 @@ app.get('/api/info', (req, res) => {
     port: process.env.PORT || 5000,
   });
 });
+
+// Code conversion endpoint (stateless, never logs or stores code)
+app.post('/api/convert', handleConvert);
 
 // Helper to normalize room code (strips dashes, spaces, case-insensitive)
 const normalizeRoomId = (id) => (id ? String(id).replace(/[^A-Za-z0-9]/g, '').toUpperCase() : '');

@@ -2,12 +2,14 @@ import React, { useState, useRef, useEffect } from 'react';
 import {
   QrCode, Copy, Check, LogOut, Laptop, Smartphone, UploadCloud,
   File, Folder, Image as ImageIcon, MessageSquare, Download, Archive,
-  X, ExternalLink, RefreshCw, Send, ScanText,
+  X, ExternalLink, RefreshCw, Send, ScanText, Code2,
   Video, VideoOff, Mic, MicOff, ScreenShare, PhoneOff, Zap, Cloud, Loader2, Lock
 } from 'lucide-react';
 import { formatBytes, formatSpeed, formatTimeRemaining } from '../utils/device';
 import { triggerDownload } from '../utils/zip';
+import { inferLanguageFromFilename, isConvertibleFile } from '../utils/codeLanguages';
 import PhotoToTextPanel from './PhotoToTextPanel';
+import CodeConverterPanel from './CodeConverterPanel';
 
 // Binds a MediaStream to a <video> element (streams can't be passed via src)
 function VideoTile({ stream, muted = false, mirror = false, label }) {
@@ -101,6 +103,8 @@ export default function RoomView({
   const [messageInput, setMessageInput] = useState('');
   const [textMode, setTextMode] = useState('scratchpad'); // default to 'scratchpad' (Live Synced Notepad)
   const [showOcrPanel, setShowOcrPanel] = useState(false);
+  const [converterSeed, setConverterSeed] = useState(null);
+  const converterSeedIdRef = useRef(0);
   const [actionToast, setActionToast] = useState(null);
   const [copiedNotifId, setCopiedNotifId] = useState(null);
   const messagesEndRef = useRef(null);
@@ -146,6 +150,38 @@ export default function RoomView({
     setMessageInput('');
   };
 
+  const showActionToast = (message) => {
+    if (actionToastTimerRef.current) {
+      clearTimeout(actionToastTimerRef.current);
+    }
+    setActionToast(message);
+    actionToastTimerRef.current = setTimeout(() => {
+      setActionToast(null);
+    }, 3000);
+  };
+
+  const handleOpenConverterWithText = (code, sourceLang = 'auto', filename = '') => {
+    converterSeedIdRef.current += 1;
+    setConverterSeed({
+      code: code || '',
+      sourceLang,
+      filename,
+      key: converterSeedIdRef.current,
+    });
+    setActiveTab('convert');
+  };
+
+  const handleConvertReceivedFile = async (file) => {
+    if (!file?.blob) return;
+    try {
+      const text = await file.blob.text();
+      const guessedLang = inferLanguageFromFilename(file.name);
+      handleOpenConverterWithText(text, guessedLang, file.name);
+    } catch {
+      showActionToast('Could not read file contents for conversion.');
+    }
+  };
+
   const handleSendOcrText = (text) => {
     const trimmed = text.trim();
     if (!trimmed) return;
@@ -153,14 +189,7 @@ export default function RoomView({
     setShowOcrPanel(false);
     setActiveTab('text');
     setTextMode('chat');
-
-    if (actionToastTimerRef.current) {
-      clearTimeout(actionToastTimerRef.current);
-    }
-    setActionToast('Extracted text sent to room');
-    actionToastTimerRef.current = setTimeout(() => {
-      setActionToast(null);
-    }, 3000);
+    showActionToast('Extracted text sent to room');
   };
 
   const handleDownloadMessageTxt = (msg) => {
@@ -283,7 +312,7 @@ export default function RoomView({
   };
 
   return (
-    <div className="w-full max-w-3xl mx-auto px-4 py-1 z-10 animate-in fade-in duration-200">
+    <div className={`w-full ${activeTab === 'convert' ? 'max-w-5xl' : 'max-w-3xl'} mx-auto px-4 py-1 z-10 animate-in fade-in duration-200 transition-[max-width]`}>
       
       {/* Top Room Bar */}
       <div className="bg-white/90 dark:bg-zinc-900/90 backdrop-blur-xl border border-zinc-200/80 dark:border-zinc-800/80 rounded-2xl p-4 sm:p-5 shadow-sm mb-4 flex flex-wrap items-center justify-between gap-3">
@@ -541,10 +570,10 @@ export default function RoomView({
       )}
 
       {/* Minimal Tabs Navigation */}
-      <div className="flex items-center gap-1 mb-4 border-b border-zinc-200 dark:border-zinc-800 pb-2">
+      <div className="flex items-center gap-1 mb-4 border-b border-zinc-200 dark:border-zinc-800 pb-2 overflow-x-auto">
         <button
           onClick={() => setActiveTab('text')}
-          className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all ${
+          className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all shrink-0 ${
             activeTab === 'text'
               ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 shadow-sm'
               : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100'
@@ -561,7 +590,7 @@ export default function RoomView({
 
         <button
           onClick={() => setActiveTab('files')}
-          className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all ${
+          className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all shrink-0 ${
             activeTab === 'files'
               ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 shadow-sm'
               : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100'
@@ -578,7 +607,7 @@ export default function RoomView({
 
         <button
           onClick={() => setActiveTab('images')}
-          className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all ${
+          className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all shrink-0 ${
             activeTab === 'images'
               ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 shadow-sm'
               : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100'
@@ -594,8 +623,20 @@ export default function RoomView({
         </button>
 
         <button
+          onClick={() => setActiveTab('convert')}
+          className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all shrink-0 ${
+            activeTab === 'convert'
+              ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 shadow-sm'
+              : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100'
+          }`}
+        >
+          <Code2 className="w-3.5 h-3.5" />
+          <span>Code Converter</span>
+        </button>
+
+        <button
           onClick={() => setActiveTab('live')}
-          className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all ${
+          className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all shrink-0 ${
             activeTab === 'live'
               ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 shadow-sm'
               : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100'
@@ -657,13 +698,25 @@ export default function RoomView({
             </div>
 
             {textMode === 'scratchpad' ? (
-              <button
-                onClick={handleCopyText}
-                className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
-              >
-                {copiedText ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedText ? 'Copied' : 'Copy All'}</span>
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => handleOpenConverterWithText(syncedText, 'auto')}
+                  disabled={!syncedText.trim()}
+                  title="Convert notepad code"
+                  className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 transition-colors"
+                >
+                  <Code2 className="w-3.5 h-3.5" />
+                  <span>Convert</span>
+                </button>
+                <button
+                  onClick={handleCopyText}
+                  className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+                >
+                  {copiedText ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedText ? 'Copied' : 'Copy All'}</span>
+                </button>
+              </div>
             ) : (
               <span className="text-[11px] text-zinc-400">
                 {messages.length} message{messages.length === 1 ? '' : 's'}
@@ -754,6 +807,16 @@ export default function RoomView({
                             >
                               <Download className="w-3 h-3" />
                               <span>.txt</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleOpenConverterWithText(msg.text, 'auto')}
+                              title="Open in Code Converter"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+                            >
+                              <Code2 className="w-3 h-3" />
+                              <span>Convert</span>
                             </button>
                           </div>
                         </div>
@@ -1049,13 +1112,26 @@ export default function RoomView({
                       </div>
                     </div>
 
-                    <button
-                      onClick={() => triggerDownload(file.blob, file.name)}
-                      className="p-1.5 rounded-lg bg-zinc-200/70 hover:bg-zinc-300 dark:bg-zinc-700 dark:hover:bg-zinc-600 text-zinc-700 dark:text-zinc-200 transition-colors shrink-0"
-                      title="Download"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {isConvertibleFile(file) && (
+                        <button
+                          type="button"
+                          onClick={() => handleConvertReceivedFile(file)}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-zinc-200/70 hover:bg-zinc-300 dark:bg-zinc-700 dark:hover:bg-zinc-600 text-zinc-700 dark:text-zinc-200 text-[11px] font-medium transition-colors"
+                          title="Convert code file"
+                        >
+                          <Code2 className="w-3 h-3" />
+                          <span>Convert</span>
+                        </button>
+                      )}
+                      <button
+                        onClick={() => triggerDownload(file.blob, file.name)}
+                        className="p-1.5 rounded-lg bg-zinc-200/70 hover:bg-zinc-300 dark:bg-zinc-700 dark:hover:bg-zinc-600 text-zinc-700 dark:text-zinc-200 transition-colors"
+                        title="Download"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -1113,7 +1189,18 @@ export default function RoomView({
         </div>
       )}
 
-      {/* TAB 4: LIVE CALL / SCREEN SHARE */}
+      {/* TAB 4: CODE CONVERTER (kept mounted while in room so tab switches preserve output) */}
+      <div className={activeTab === 'convert' ? 'block' : 'hidden'}>
+        <CodeConverterPanel
+          key={converterSeed?.key ?? 0}
+          initialPayload={converterSeed}
+          peersCount={peers.length}
+          onSendFile={onSendFiles}
+          onToast={showActionToast}
+        />
+      </div>
+
+      {/* TAB 5: LIVE CALL / SCREEN SHARE */}
       {activeTab === 'live' && (
         <div className="bg-white/90 dark:bg-zinc-900/90 border border-zinc-200/80 dark:border-zinc-800/80 rounded-2xl p-4 sm:p-5 shadow-xs space-y-4">
           <div className="flex items-center justify-between border-b border-zinc-100 dark:border-zinc-800/60 pb-3">
