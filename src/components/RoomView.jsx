@@ -61,6 +61,7 @@ export default function RoomView({
   activeTransfers,
   receivedFiles,
   onCancelTransfer,
+  onClearFinishedTransfers,
   syncedText,
   onTextChange,
   messages = [],
@@ -967,52 +968,153 @@ export default function RoomView({
             </div>
           </div>
 
-          {/* Active Transfers */}
-          {activeTransfers.length > 0 && (
-            <div className="bg-white/90 dark:bg-zinc-900/90 border border-zinc-200/80 dark:border-zinc-800/80 rounded-2xl p-4 shadow-xs space-y-2.5">
-              <h4 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                Transferring ({activeTransfers.length})
-              </h4>
-              <div className="space-y-2">
-                {activeTransfers.map((item) => (
-                  <div
-                    key={item.fileId}
-                    className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-800/60 border border-zinc-200/60 dark:border-zinc-700/60 space-y-1.5"
-                  >
-                    <div className="flex items-center justify-between text-xs">
-                      <div className="flex items-center gap-2 overflow-hidden pr-2">
-                        <span className="font-medium text-zinc-900 dark:text-zinc-100 truncate">
-                          {item.name}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2.5 shrink-0 text-zinc-400 text-[11px]">
-                        <span>{formatSpeed(item.speed)}</span>
-                        <span>{formatTimeRemaining(item.eta)}</span>
-                        <button
-                          onClick={() => onCancelTransfer(item.fileId)}
-                          className="hover:text-rose-500"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
+          {/* Active & Queued Transfers (Overall + Per-File) */}
+          {activeTransfers.length > 0 && (() => {
+            const totalBatchBytes = activeTransfers.reduce((acc, t) => acc + (t.totalBytes ?? t.size ?? 0), 0);
+            const transferredBatchBytes = activeTransfers.reduce((acc, t) => {
+              if (t.state === 'done') return acc + (t.totalBytes ?? t.size ?? 0);
+              return acc + Math.min(t.bytesTransferred || 0, t.totalBytes ?? t.size ?? 0);
+            }, 0);
+            const overallProgress = totalBatchBytes > 0
+              ? Math.min(100, Math.round((transferredBatchBytes / totalBatchBytes) * 100))
+              : activeTransfers.every((t) => t.state === 'done') ? 100 : 0;
+            const activeItem = activeTransfers.find((t) => t.state === 'sending' || t.state === 'saving');
+            const activeSpeed = activeItem?.speed || 0;
+            const remainingBatchBytes = Math.max(0, totalBatchBytes - transferredBatchBytes);
+            const overallEta = activeSpeed > 0 ? remainingBatchBytes / activeSpeed : 0;
+            const hasFinished = activeTransfers.some((t) => ['done', 'cancelled', 'failed'].includes(t.state));
+            const inFlightCount = activeTransfers.filter((t) => ['waiting', 'sending', 'saving'].includes(t.state)).length;
 
-                    <div className="w-full bg-zinc-200 dark:bg-zinc-700 h-1.5 rounded-full overflow-hidden">
+            const stateBadgeClass = (state) => {
+              switch (state) {
+                case 'done':
+                  return 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-400 border-emerald-200/70 dark:border-emerald-900/50';
+                case 'cancelled':
+                  return 'bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400 border-zinc-200 dark:border-zinc-700';
+                case 'failed':
+                  return 'bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 border-rose-200/70 dark:border-rose-900/50';
+                case 'saving':
+                  return 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-400 border-blue-200/70 dark:border-blue-900/50';
+                case 'sending':
+                  return 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 border-transparent';
+                default:
+                  return 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-400 border-amber-200/70 dark:border-amber-900/50';
+              }
+            };
+
+            return (
+              <div className="bg-white/90 dark:bg-zinc-900/90 border border-zinc-200/80 dark:border-zinc-800/80 rounded-2xl p-4 shadow-xs space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <h4 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                      Transfers ({activeTransfers.length})
+                    </h4>
+                    {inFlightCount > 0 && (
+                      <span className="text-[10px] font-mono text-zinc-500 dark:text-zinc-400">
+                        {inFlightCount} active
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2.5 text-[11px] text-zinc-400 font-mono">
+                    {activeSpeed > 0 && <span>{formatSpeed(activeSpeed)}</span>}
+                    {overallEta > 0 && <span>{formatTimeRemaining(overallEta)}</span>}
+                    {hasFinished && onClearFinishedTransfers && (
+                      <button
+                        type="button"
+                        onClick={onClearFinishedTransfers}
+                        className="font-sans text-[11px] font-medium text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
+                      >
+                        Clear finished
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Overall progress bar across batch */}
+                {activeTransfers.length > 1 && (
+                  <div className="space-y-1 pb-1 border-b border-zinc-100 dark:border-zinc-800/80">
+                    <div className="w-full bg-zinc-200 dark:bg-zinc-800 h-2 rounded-full overflow-hidden">
                       <div
                         className="bg-zinc-900 dark:bg-zinc-100 h-full rounded-full transition-all duration-200"
-                        style={{ width: `${item.progress}%` }}
+                        style={{ width: `${overallProgress}%` }}
                       />
                     </div>
-
                     <div className="flex items-center justify-between text-[10px] text-zinc-400 font-mono">
-                      <span>{formatBytes(item.bytesTransferred)} / {formatBytes(item.totalBytes)}</span>
-                      <span>{item.progress}%</span>
+                      <span>Overall: {formatBytes(transferredBatchBytes)} / {formatBytes(totalBatchBytes)}</span>
+                      <span>{overallProgress}%</span>
                     </div>
                   </div>
-                ))}
+                )}
+
+                <div className="space-y-2 max-h-[340px] overflow-y-auto pr-0.5">
+                  {activeTransfers.map((item) => {
+                    const st = item.state || 'waiting';
+                    const isTerminal = ['done', 'cancelled', 'failed'].includes(st);
+                    const total = item.totalBytes ?? item.size ?? 0;
+                    const doneBytes = st === 'done' ? total : (item.bytesTransferred || 0);
+                    const pct = item.progress ?? (total === 0 ? (st === 'done' ? 100 : 0) : Math.min(100, Math.round((doneBytes / total) * 100)));
+
+                    return (
+                      <div
+                        key={item.fileId}
+                        className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-800/60 border border-zinc-200/60 dark:border-zinc-700/60 space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between text-xs gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className={`px-1.5 py-0.5 rounded-md text-[10px] font-medium border shrink-0 ${stateBadgeClass(st)}`}>
+                              {st}
+                            </span>
+                            <span className="text-[10px] font-mono text-zinc-400 shrink-0">
+                              {item.isSending ? '↑' : '↓'}
+                            </span>
+                            <span className="font-medium text-zinc-900 dark:text-zinc-100 truncate">
+                              {item.name}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0 text-zinc-400 text-[11px]">
+                            {!isTerminal && item.speed > 0 && <span>{formatSpeed(item.speed)}</span>}
+                            {!isTerminal && item.eta > 0 && <span>{formatTimeRemaining(item.eta)}</span>}
+                            <button
+                              type="button"
+                              onClick={() => onCancelTransfer(item.fileId)}
+                              title={isTerminal ? 'Dismiss' : 'Cancel transfer'}
+                              className="hover:text-rose-500 p-0.5"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="w-full bg-zinc-200 dark:bg-zinc-700 h-1.5 rounded-full overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all duration-200 ${
+                              st === 'failed'
+                                ? 'bg-rose-500'
+                                : st === 'done'
+                                ? 'bg-emerald-500'
+                                : 'bg-zinc-900 dark:bg-zinc-100'
+                            }`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+
+                        <div className="flex items-center justify-between text-[10px] text-zinc-400 font-mono">
+                          <span>{formatBytes(doneBytes)} / {formatBytes(total)}</span>
+                          <span>{pct}%</span>
+                        </div>
+
+                        {st === 'failed' && item.error && (
+                          <p className="text-[11px] text-rose-500 break-words">
+                            {item.error}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* Received Files List */}
           <div className="bg-white/90 dark:bg-zinc-900/90 border border-zinc-200/80 dark:border-zinc-800/80 rounded-2xl p-4 sm:p-5 shadow-xs space-y-3">
@@ -1066,7 +1168,7 @@ export default function RoomView({
                   </div>
                 )}
               </div>
-              {receivedFiles.length > 1 && (
+              {receivedFiles.filter((f) => Boolean(f.blob)).length > 1 && (
                 <button
                   onClick={onDownloadAllZip}
                   className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 transition-opacity hover:opacity-90"
@@ -1113,7 +1215,7 @@ export default function RoomView({
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0">
-                      {isConvertibleFile(file) && (
+                      {isConvertibleFile(file) && file.blob && (
                         <button
                           type="button"
                           onClick={() => handleConvertReceivedFile(file)}
@@ -1124,13 +1226,24 @@ export default function RoomView({
                           <span>Convert</span>
                         </button>
                       )}
-                      <button
-                        onClick={() => triggerDownload(file.blob, file.name)}
-                        className="p-1.5 rounded-lg bg-zinc-200/70 hover:bg-zinc-300 dark:bg-zinc-700 dark:hover:bg-zinc-600 text-zinc-700 dark:text-zinc-200 transition-colors"
-                        title="Download"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                      </button>
+                      {file.blob ? (
+                        <button
+                          onClick={() => {
+                            triggerDownload(file.blob, file.name);
+                            if (file.cleanupTempFile) {
+                              setTimeout(() => file.cleanupTempFile?.(), 15000);
+                            }
+                          }}
+                          className="p-1.5 rounded-lg bg-zinc-200/70 hover:bg-zinc-300 dark:bg-zinc-700 dark:hover:bg-zinc-600 text-zinc-700 dark:text-zinc-200 transition-colors"
+                          title="Download"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                        </button>
+                      ) : (
+                        <span className="px-2 py-1 rounded-md text-[10px] font-medium bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border border-emerald-200/60 dark:border-emerald-900/50">
+                          Saved
+                        </span>
+                      )}
                     </div>
                   </div>
                 ))}

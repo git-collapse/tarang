@@ -1,16 +1,27 @@
 /**
- * DropSync Transfer Manager
- * Handles WebRTC P2P DataChannels with Socket.IO signaling and automatic relay fallback.
+ * तरंग Transfer Manager
+ * Handles WebRTC P2P DataChannels (chunked streaming + backpressure) with Socket.IO signaling and fallback relay.
  */
 
 import { encryptString, decryptString, encryptBytes, decryptBytes } from './crypto';
+import {
+  CONTROL_TYPES,
+  PROTOCOL_VERSION,
+  RELAY_CHUNK_BYTES,
+  SENDER_HIGH_WATER_BYTES,
+  SENDER_LOW_WATER_BYTES,
+  TRANSFER_STATES,
+  UI_THROTTLE_MS,
+  computeChunkSizing,
+  createFileId,
+  decodeChunkFrame,
+  encodeChunkFrame,
+  sanitizeRelativePath,
+  validateIncomingFileMeta,
+} from './transferProtocol';
+import { createReceiveWriter, sweepOrphanedOpfsTempFiles } from './receiveStorage';
 
-// High-performance transfer constants
-// 64KB is optimal for WebRTC DataChannel (RFC 8831 / Chromium SCTP max message size without fragmentation)
-const P2P_CHUNK_SIZE = 64 * 1024;      // 64 KB for direct WebRTC P2P
-const RELAY_CHUNK_SIZE = 256 * 1024;   // 256 KB for WebSocket relay (4x fewer roundtrips)
-const BUFFER_THRESHOLD = 2 * 1024 * 1024; // 2MB pipeline buffer (keeps WebRTC pipeline saturated at multi-MB/s)
-const BUFFER_LOW_THRESHOLD = 512 * 1024;  // 512KB wake-up threshold
+const HANDSHAKE_TIMEOUT_MS = 30_000;
 
 // STUN-only frontend fallback; TURN credentials are issued dynamically from
 // /api/ice-servers and never hardcoded in client code.
@@ -27,31 +38,42 @@ export class TransferManager {
     this.iceServers = options.iceServers?.length ? options.iceServers : DEFAULT_ICE_SERVERS;
     this.iceTransportPolicy = options.iceTransportPolicy === 'relay' ? 'relay' : 'all';
 
+    // Optional File System Access API directory handle chosen by user click
+    this.saveDirectoryHandle = options.saveDirectoryHandle || null;
+    this.sessionUsedNames = new Set();
+    this.opfsCleanupCallbacks = new Set();
+
     // peerId -> RTCPeerConnection
     this.peerConnections = new Map();
     // peerId -> RTCDataChannel
     this.dataChannels = new Map();
-    // peerId -> 'direct' | 'relayed' (detected from WebRTC ICE candidate-pair stats)
+    // peerId -> 'direct' | 'relayed'
     this.peerTransportModes = new Map();
     // peerId -> array of queued ICE candidates before remote description is set
     this.queuedCandidates = new Map();
-    // Perfect-negotiation bookkeeping (supports mid-call renegotiation for media)
-    this.makingOffer = new Map();   // peerId -> bool
-    this.politeFlags = new Map();   // peerId -> bool
+    // Perfect-negotiation bookkeeping
+    this.makingOffer = new Map();
+    this.politeFlags = new Map();
 
-    // Shared local media stream (camera / screen share) added to every peer
+    // Per-peer sequential outgoing file queue: peerId -> { running: boolean, jobs: [] }
+    this.peerSendQueues = new Map();
+
+    // Shared local media stream (camera / screen share)
     this.localStream = null;
     this.lastMode = null;
 
-    // AES-GCM key for encrypting server-relayed payloads (null = plaintext)
+    // AES-GCM key for encrypting server-relayed payloads
     this.cryptoKey = options.cryptoKey || null;
 
-    // fileId -> { meta, receivedChunks, totalReceivedBytes, startTime, lastTime, lastBytes }
+    // fileId -> incoming transfer state
     this.incomingTransfers = new Map();
-    // fileId -> { isCancelled: boolean }
+    // fileId -> outgoing transfer job
     this.outgoingTransfers = new Map();
 
+    this.destroyed = false;
+
     this.setupSocketListeners();
+    sweepOrphanedOpfsTempFiles().catch(() => {});
   }
 
   setupSocketListeners() {
@@ -63,7 +85,8 @@ export class TransferManager {
     this.socket.on('relay-chunk-meta', async ({ fromPeerId, fileMeta }) => {
       try {
         const json = await decryptString(this.cryptoKey, fileMeta);
-        this.handleIncomingMeta(JSON.parse(json), fromPeerId, 'relay');
+        const meta = JSON.parse(json);
+        await this.handleIncomingRelayStart(meta, fromPeerId);
       } catch (err) {
         console.warn('[relay] bad meta payload:', err);
       }
@@ -75,7 +98,7 @@ export class TransferManager {
     });
 
     this.socket.on('relay-chunk-complete', ({ fileId }) => {
-      this.handleIncomingComplete(fileId);
+      this.handleIncomingEnd(fileId);
     });
   }
 
@@ -87,6 +110,23 @@ export class TransferManager {
     if (Array.isArray(iceServers) && iceServers.length > 0) {
       this.iceServers = iceServers;
     }
+  }
+
+  setSaveDirectoryHandle(handle) {
+    this.saveDirectoryHandle = handle || null;
+  }
+
+  registerTempCleanup(fn) {
+    if (typeof fn === 'function') {
+      this.opfsCleanupCallbacks.add(fn);
+    }
+  }
+
+  async cleanupOpfsTempFiles() {
+    const tasks = [...this.opfsCleanupCallbacks].map((fn) => fn().catch(() => {}));
+    this.opfsCleanupCallbacks.clear();
+    await Promise.all(tasks);
+    await sweepOrphanedOpfsTempFiles();
   }
 
   // --- WebRTC Connection Management ---
@@ -102,8 +142,6 @@ export class TransferManager {
     });
     this.peerConnections.set(targetPeerId, pc);
     this.makingOffer.set(targetPeerId, false);
-    // The side that did NOT initiate is "polite": on a signaling collision it
-    // yields, the impolite side wins. This keeps renegotiation glare-safe.
     this.politeFlags.set(targetPeerId, !isInitiator);
 
     pc.onicecandidate = (event) => {
@@ -115,7 +153,6 @@ export class TransferManager {
       }
     };
 
-    // Fires on initial connect AND whenever tracks are added/removed (media).
     pc.onnegotiationneeded = async () => {
       try {
         this.makingOffer.set(targetPeerId, true);
@@ -131,11 +168,8 @@ export class TransferManager {
       }
     };
 
-    // Remote camera / screen-share stream arrives here
     pc.ontrack = (event) => {
       const [stream] = event.streams;
-
-      // Force zero receiver jitter buffer delay for ultra-low latency scrolling
       try {
         if (event.receiver) {
           if ('playoutDelayHint' in event.receiver) {
@@ -167,6 +201,7 @@ export class TransferManager {
           this.callbacks.onPeerConnected(targetPeerId);
         }
       } else if (['disconnected', 'failed', 'closed'].includes(state)) {
+        this.failTransfersForPeer(targetPeerId, 'Connection lost before transfer finished.');
         if (this.callbacks.onPeerDisconnected) {
           this.callbacks.onPeerDisconnected(targetPeerId);
         }
@@ -181,7 +216,6 @@ export class TransferManager {
       }
     };
 
-    // If a call is already in progress, share our media with the new peer too.
     if (this.localStream) {
       for (const track of this.localStream.getTracks()) {
         pc.addTrack(track, this.localStream);
@@ -190,7 +224,6 @@ export class TransferManager {
     }
 
     if (isInitiator) {
-      // Creating the channel triggers onnegotiationneeded, which sends the offer.
       const channel = pc.createDataChannel('tarang-data', { ordered: true });
       this.setupDataChannel(channel, targetPeerId);
       this.dataChannels.set(targetPeerId, channel);
@@ -208,7 +241,7 @@ export class TransferManager {
   setupDataChannel(channel, peerId) {
     channel.binaryType = 'arraybuffer';
     try {
-      channel.bufferedAmountLowThreshold = BUFFER_LOW_THRESHOLD;
+      channel.bufferedAmountLowThreshold = SENDER_LOW_WATER_BYTES;
     } catch {}
 
     channel.onopen = () => {
@@ -222,11 +255,13 @@ export class TransferManager {
 
     channel.onclose = () => {
       console.log(`[P2P] DataChannel closed with peer: ${peerId}`);
+      this.failTransfersForPeer(peerId, 'Data channel closed during transfer.');
       this.updateMode();
     };
 
     channel.onerror = (err) => {
       console.warn(`[P2P] DataChannel error with ${peerId}:`, err);
+      this.failTransfersForPeer(peerId, 'Data channel error during transfer.');
     };
 
     channel.onmessage = (event) => {
@@ -237,7 +272,6 @@ export class TransferManager {
   async handleSignal(fromPeerId, data) {
     let pc = this.peerConnections.get(fromPeerId);
     if (!pc) {
-      // We're being contacted first, so we're the receiver (polite side).
       pc = this.createPeerConnection(fromPeerId, false);
     }
     const polite = this.politeFlags.get(fromPeerId);
@@ -249,14 +283,12 @@ export class TransferManager {
           description.type === 'offer' &&
           (this.makingOffer.get(fromPeerId) || pc.signalingState !== 'stable');
 
-        // Impolite peer ignores a colliding offer; polite peer rolls back and accepts.
         if (!polite && offerCollision) {
           return;
         }
 
         await pc.setRemoteDescription(description);
 
-        // Flush any ICE candidates that arrived before the remote description.
         const queued = this.queuedCandidates.get(fromPeerId) || [];
         for (const candidate of queued) {
           try {
@@ -288,7 +320,6 @@ export class TransferManager {
           this.queuedCandidates.get(fromPeerId).push(data.candidate);
         }
       } else if (data.type === 'media-stop') {
-        // Explicit teardown of remote media stream on receiver
         if (this.callbacks.onRemoteStreamEnded) {
           this.callbacks.onRemoteStreamEnded(fromPeerId);
         }
@@ -303,6 +334,9 @@ export class TransferManager {
   }
 
   cleanupPeer(peerId) {
+    this.failTransfersForPeer(peerId, 'Peer disconnected.');
+    this.peerSendQueues.delete(peerId);
+
     if (this.dataChannels.has(peerId)) {
       try {
         this.dataChannels.get(peerId).close();
@@ -322,7 +356,6 @@ export class TransferManager {
     this.updateMode();
   }
 
-  // Inspect selected ICE candidate pair to distinguish Direct P2P vs TURN Relayed.
   async refreshPeerTransportMode(peerId, pc) {
     if (!pc || typeof pc.getStats !== 'function') return;
     try {
@@ -357,8 +390,6 @@ export class TransferManager {
       // Ignore stats errors on closing connections
     }
   }
-
-  // --- Connection mode (direct P2P vs TURN/server relayed fallback) for the UI badge ---
 
   updateMode() {
     let anyOpen = false;
@@ -404,7 +435,6 @@ export class TransferManager {
   async startLocalMedia({ screen = false, video = true, audio = true } = {}) {
     let stream;
     if (screen) {
-      // Screen share tuned for ultra-low latency: 1080p max, 30fps smooth motion, no high latency buffering
       stream = await navigator.mediaDevices.getDisplayMedia({
         video: {
           width: { max: 1920 },
@@ -414,7 +444,6 @@ export class TransferManager {
         audio: false,
       });
     } else {
-      // Camera tuned for crisp, instant realtime communication: 720p 30fps with hardware echo cancellation
       stream = await navigator.mediaDevices.getUserMedia({
         video: video
           ? {
@@ -436,23 +465,19 @@ export class TransferManager {
     this.localStream = stream;
     this.isScreenShare = screen;
 
-    // Hint the WebRTC video encoder: 'motion' prioritizes instant scroll responsiveness without stutter
     const videoTrack = stream.getVideoTracks()[0];
     if (videoTrack) {
       videoTrack.contentHint = 'motion';
     }
 
-    // Add every track to every peer connection -> triggers renegotiation.
     for (const [, pc] of this.peerConnections) {
       for (const track of stream.getTracks()) {
-        const sender = pc.addTrack(track, stream);
-        // Prioritize ultra-low latency hardware codecs (VP8 or H264) over heavy AV1/VP9
+        pc.addTrack(track, stream);
         this.prioritizeFastCodec(pc);
       }
       await this.applyBitrateCaps(pc, screen);
     }
 
-    // When the user stops a screen share from the browser's own UI, tear down.
     if (screen && videoTrack) {
       videoTrack.onended = () => this.stopLocalMedia();
     }
@@ -463,7 +488,6 @@ export class TransferManager {
     return stream;
   }
 
-  // Prioritize hardware-accelerated low-latency video codecs (VP8, H264)
   prioritizeFastCodec(pc) {
     try {
       const transceivers = pc.getTransceivers ? pc.getTransceivers() : [];
@@ -471,7 +495,6 @@ export class TransferManager {
         if (t.sender && t.sender.track && t.sender.track.kind === 'video' && typeof RTCRtpSender.getCapabilities === 'function') {
           const capabilities = RTCRtpSender.getCapabilities('video');
           if (capabilities && capabilities.codecs) {
-            // Sort codecs so VP8 and H264 (baseline) are tried first for instant encoding
             const preferredCodecs = [...capabilities.codecs].sort((a, b) => {
               const aMime = a.mimeType.toLowerCase();
               const bMime = b.mimeType.toLowerCase();
@@ -492,7 +515,6 @@ export class TransferManager {
     }
   }
 
-  // Cap bitrate / framerate so uplinks stay buttery smooth with minimum latency
   async applyBitrateCaps(pc, screen) {
     for (const sender of pc.getSenders()) {
       if (sender.track?.kind !== 'video') continue;
@@ -501,13 +523,10 @@ export class TransferManager {
         if (!params.encodings || params.encodings.length === 0) {
           params.encodings = [{}];
         }
-        // Adaptive bitrate: 1.5 Mbps for screen (avoids Wi-Fi/4G/5G bufferbloat queueing)
-        // 30-60 fps dynamic with priority: 'high'
         params.encodings[0].maxBitrate = screen ? 1500000 : 900000;
         params.encodings[0].maxFramerate = 30;
         params.encodings[0].networkPriority = 'high';
         params.encodings[0].priority = 'high';
-        // Maintain framerate ensures live scrolling never stutters or lags behind
         params.degradationPreference = 'maintain-framerate';
         await sender.setParameters(params);
       } catch (err) {
@@ -526,11 +545,10 @@ export class TransferManager {
       for (const sender of pc.getSenders()) {
         if (sender.track) {
           try {
-            pc.removeTrack(sender); // triggers renegotiation on the far side
+            pc.removeTrack(sender);
           } catch {}
         }
       }
-      // Send explicit stop event to peer so receiver clears the video tile immediately
       this.socket.emit('signal', {
         targetPeerId: peerId,
         data: { type: 'media-stop' },
@@ -551,292 +569,1007 @@ export class TransferManager {
     this.localStream?.getVideoTracks().forEach((t) => (t.enabled = enabled));
   }
 
+  // --- Helpers for UI state notifications ---
+
+  emitTransferUpdate(transferObj, force = false) {
+    const now = Date.now();
+    if (!force && transferObj.lastUiEmit && now - transferObj.lastUiEmit < UI_THROTTLE_MS) {
+      return;
+    }
+    transferObj.lastUiEmit = now;
+
+    const total = transferObj.size || 0;
+    const bytes = transferObj.bytesTransferred || 0;
+    const progress = total === 0
+      ? (transferObj.state === TRANSFER_STATES.DONE ? 100 : 0)
+      : Math.min(100, Math.round((bytes / total) * 100));
+
+    const payload = {
+      fileId: transferObj.fileId,
+      peerId: transferObj.peerId,
+      name: transferObj.name,
+      relativePath: transferObj.relativePath,
+      size: total,
+      totalBytes: total,
+      bytesTransferred: bytes,
+      progress,
+      speed: transferObj.speed || 0,
+      eta: transferObj.eta || 0,
+      state: transferObj.state,
+      error: transferObj.error || '',
+      isSending: transferObj.isSending,
+    };
+
+    if (this.callbacks.onTransferProgress) {
+      this.callbacks.onTransferProgress(payload);
+    }
+  }
+
+  sendControlMessage(channel, obj) {
+    if (!channel || channel.readyState !== 'open') return false;
+    try {
+      channel.send(JSON.stringify(obj));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   // --- Incoming Message & Chunk Handling ---
 
   handleChannelMessage(rawMsg, fromPeerId) {
     if (typeof rawMsg === 'string') {
+      let payload;
       try {
-        const payload = JSON.parse(rawMsg);
-        if (payload.type === 'meta') {
-          this.handleIncomingMeta(payload.fileMeta, fromPeerId, 'p2p');
-        } else if (payload.type === 'complete') {
-          this.handleIncomingComplete(payload.fileId);
-        }
+        payload = JSON.parse(rawMsg);
       } catch (err) {
-        console.error('Failed to parse text message:', err);
+        console.error('Failed to parse control message:', err);
+        return;
       }
-    } else if (rawMsg instanceof ArrayBuffer) {
-      // Binary header: first 36 bytes = UUID (fileId string), followed by 4 bytes = chunkIndex (Uint32), then binary data
-      const view = new DataView(rawMsg);
-      const fileIdLength = view.getUint8(0);
-      const textDecoder = new TextDecoder();
-      const fileId = textDecoder.decode(new Uint8Array(rawMsg, 1, fileIdLength));
-      const chunkIndex = view.getUint32(1 + fileIdLength);
-      const chunkData = rawMsg.slice(1 + fileIdLength + 4);
+      this.handleControlMessage(payload, fromPeerId);
+      return;
+    }
 
-      this.handleIncomingChunk(fileId, chunkIndex, chunkData);
+    if (rawMsg instanceof ArrayBuffer) {
+      try {
+        const { fileId, chunkIndex, chunkData } = decodeChunkFrame(rawMsg);
+        this.handleIncomingChunk(fileId, chunkIndex, chunkData);
+      } catch (err) {
+        console.warn('[P2P] Dropped malformed binary frame:', err?.message);
+      }
     }
   }
 
-  handleIncomingMeta(fileMeta, fromPeerId, method) {
-    this.incomingTransfers.set(fileMeta.id, {
-      meta: fileMeta,
-      fromPeerId,
-      method,
-      receivedChunks: new Array(fileMeta.totalChunks),
-      receivedCount: 0,
-      totalReceivedBytes: 0,
-      startTime: Date.now(),
-      lastTime: Date.now(),
-      lastBytes: 0,
-      currentSpeed: 0,
-    });
+  handleControlMessage(payload, fromPeerId) {
+    if (!payload || typeof payload !== 'object') return;
+    const channel = this.dataChannels.get(fromPeerId);
+
+    // Legacy client compatibility check
+    if (payload.type === 'meta') {
+      const legacyId = payload.fileMeta?.id;
+      const reason = 'Incompatible client version: please refresh both devices.';
+      this.sendControlMessage(channel, {
+        type: CONTROL_TYPES.REJECT,
+        protocolVersion: PROTOCOL_VERSION,
+        fileId: legacyId,
+        reason,
+      });
+      return;
+    }
+
+    switch (payload.type) {
+      case CONTROL_TYPES.OFFER:
+        this.handleIncomingOffer(payload, fromPeerId);
+        break;
+      case CONTROL_TYPES.FILE_START:
+        this.handleIncomingFileStart(payload, fromPeerId);
+        break;
+      case CONTROL_TYPES.FILE_END:
+        this.handleIncomingEnd(payload.fileId, payload);
+        break;
+      case CONTROL_TYPES.ACCEPT:
+      case CONTROL_TYPES.REJECT:
+      case CONTROL_TYPES.ACK_COMPLETE:
+      case CONTROL_TYPES.PAUSE:
+      case CONTROL_TYPES.RESUME:
+        this.handleSenderControl(payload);
+        break;
+      case CONTROL_TYPES.CANCEL:
+        this.handleRemoteCancel(payload.fileId);
+        break;
+      case CONTROL_TYPES.ERROR:
+        this.handleRemoteError(payload.fileId, payload.reason);
+        break;
+      default:
+        break;
+    }
+  }
+
+  async handleIncomingOffer(meta, fromPeerId) {
+    const channel = this.dataChannels.get(fromPeerId);
+    const validation = validateIncomingFileMeta(meta);
+    if (!validation.valid) {
+      this.sendControlMessage(channel, {
+        type: CONTROL_TYPES.REJECT,
+        protocolVersion: PROTOCOL_VERSION,
+        fileId: meta?.fileId,
+        reason: validation.reason,
+      });
+      return;
+    }
+
+    const { fileId, size, mimeType } = meta;
+    const sanitized = sanitizeRelativePath(meta.relativePath || meta.name, meta.name);
+
+    const uiRecord = {
+      fileId,
+      peerId: fromPeerId,
+      name: sanitized.name,
+      relativePath: sanitized.relativePath,
+      size,
+      bytesTransferred: 0,
+      speed: 0,
+      eta: 0,
+      state: TRANSFER_STATES.WAITING,
+      error: '',
+      isSending: false,
+      lastUiEmit: 0,
+    };
 
     if (this.callbacks.onTransferStart) {
-      this.callbacks.onTransferStart({
-        fileId: fileMeta.id,
-        name: fileMeta.name,
-        size: fileMeta.size,
-        mimeType: fileMeta.mimeType,
-        relativePath: fileMeta.relativePath,
-        isSending: false,
-      });
+      this.callbacks.onTransferStart({ ...uiRecord, totalBytes: size, progress: 0 });
     }
+
+    const storageResult = await createReceiveWriter({
+      fileId,
+      name: sanitized.name,
+      relativePath: sanitized.relativePath,
+      size,
+      mimeType: mimeType || 'application/octet-stream',
+      saveDirectoryHandle: this.saveDirectoryHandle,
+      sessionUsedNames: this.sessionUsedNames,
+      onBackpressureChange: (shouldPause) => {
+        const current = this.incomingTransfers.get(fileId);
+        if (!current || current.aborted || current.completed) return;
+        this.sendControlMessage(channel, {
+          type: shouldPause ? CONTROL_TYPES.PAUSE : CONTROL_TYPES.RESUME,
+          protocolVersion: PROTOCOL_VERSION,
+          fileId,
+        });
+      },
+      onWriteError: (err) => {
+        this.abortIncomingTransfer(fileId, err?.message || 'Disk write error.', true);
+      },
+    });
+
+    if (!storageResult.ok) {
+      uiRecord.state = TRANSFER_STATES.FAILED;
+      uiRecord.error = storageResult.reason;
+      this.emitTransferUpdate(uiRecord, true);
+      this.sendControlMessage(channel, {
+        type: CONTROL_TYPES.REJECT,
+        protocolVersion: PROTOCOL_VERSION,
+        fileId,
+        reason: storageResult.reason,
+      });
+      return;
+    }
+
+    const writer = storageResult.writer;
+    uiRecord.name = writer.name;
+    uiRecord.relativePath = writer.relativePath;
+
+    this.incomingTransfers.set(fileId, {
+      ...uiRecord,
+      meta,
+      method: 'p2p',
+      writer,
+      expectedChunkIndex: 0,
+      bytesTransferred: 0,
+      startTime: Date.now(),
+      lastSampleTime: Date.now(),
+      lastSampleBytes: 0,
+      aborted: false,
+      completed: false,
+    });
+
+    if (!this.sendControlMessage(channel, {
+      type: CONTROL_TYPES.ACCEPT,
+      protocolVersion: PROTOCOL_VERSION,
+      fileId,
+    })) {
+      await this.abortIncomingTransfer(fileId, 'Connection closed before accepting file.', false);
+    }
+  }
+
+  async handleIncomingRelayStart(meta, fromPeerId) {
+    const validation = validateIncomingFileMeta(meta);
+    if (!validation.valid) return;
+
+    const sanitized = sanitizeRelativePath(meta.relativePath || meta.name, meta.name);
+    const storageResult = await createReceiveWriter({
+      fileId: meta.fileId,
+      name: sanitized.name,
+      relativePath: sanitized.relativePath,
+      size: meta.size,
+      mimeType: meta.mimeType || 'application/octet-stream',
+      saveDirectoryHandle: this.saveDirectoryHandle,
+      sessionUsedNames: this.sessionUsedNames,
+      onWriteError: (err) => {
+        this.abortIncomingTransfer(meta.fileId, err?.message || 'Disk write error.', false);
+      },
+    });
+
+    if (!storageResult.ok) {
+      const failed = {
+        fileId: meta.fileId,
+        peerId: fromPeerId,
+        name: sanitized.name,
+        relativePath: sanitized.relativePath,
+        size: meta.size,
+        totalBytes: meta.size,
+        bytesTransferred: 0,
+        progress: 0,
+        speed: 0,
+        eta: 0,
+        state: TRANSFER_STATES.FAILED,
+        error: storageResult.reason,
+        isSending: false,
+      };
+      this.callbacks.onTransferStart?.(failed);
+      this.callbacks.onTransferProgress?.(failed);
+      return;
+    }
+
+    const writer = storageResult.writer;
+    const transfer = {
+      fileId: meta.fileId,
+      peerId: fromPeerId,
+      name: writer.name,
+      relativePath: writer.relativePath,
+      size: meta.size,
+      bytesTransferred: 0,
+      speed: 0,
+      eta: 0,
+      state: TRANSFER_STATES.SENDING,
+      error: '',
+      isSending: false,
+      lastUiEmit: 0,
+      meta,
+      method: 'relay',
+      writer,
+      expectedChunkIndex: 0,
+      startTime: Date.now(),
+      lastSampleTime: Date.now(),
+      lastSampleBytes: 0,
+      aborted: false,
+      completed: false,
+    };
+
+    this.incomingTransfers.set(meta.fileId, transfer);
+    this.callbacks.onTransferStart?.({ ...transfer, totalBytes: meta.size, progress: 0 });
+    this.emitTransferUpdate(transfer, true);
+  }
+
+  handleIncomingFileStart(meta, fromPeerId) {
+    const transfer = this.incomingTransfers.get(meta?.fileId);
+    const channel = this.dataChannels.get(fromPeerId);
+
+    if (!transfer) {
+      this.sendControlMessage(channel, {
+        type: CONTROL_TYPES.REJECT,
+        protocolVersion: PROTOCOL_VERSION,
+        fileId: meta?.fileId,
+        reason: 'Received file-start for an unaccepted transfer.',
+      });
+      return;
+    }
+
+    const validation = validateIncomingFileMeta(meta);
+    if (!validation.valid || meta.size !== transfer.meta.size) {
+      this.abortIncomingTransfer(transfer.fileId, validation.reason || 'Metadata mismatch.', true);
+      return;
+    }
+
+    transfer.meta = meta;
+    transfer.state = TRANSFER_STATES.SENDING;
+    transfer.startTime = Date.now();
+    transfer.lastSampleTime = Date.now();
+    this.emitTransferUpdate(transfer, true);
   }
 
   handleIncomingChunk(fileId, chunkIndex, chunkData) {
     const transfer = this.incomingTransfers.get(fileId);
-    if (!transfer) return;
+    if (!transfer || transfer.aborted || transfer.completed) return;
 
-    transfer.receivedChunks[chunkIndex] = chunkData;
-    transfer.receivedCount += 1;
-    transfer.totalReceivedBytes += chunkData.byteLength || chunkData.length || 0;
-
-    const now = Date.now();
-    const timeDiff = (now - transfer.lastTime) / 1000;
-    if (timeDiff >= 0.5 || transfer.receivedCount === transfer.meta.totalChunks) {
-      const bytesDiff = transfer.totalReceivedBytes - transfer.lastBytes;
-      transfer.currentSpeed = bytesDiff / (timeDiff || 0.001);
-      transfer.lastTime = now;
-      transfer.lastBytes = transfer.totalReceivedBytes;
-
-      const progress = Math.min(100, Math.round((transfer.totalReceivedBytes / transfer.meta.size) * 100));
-      const remainingBytes = transfer.meta.size - transfer.totalReceivedBytes;
-      const eta = transfer.currentSpeed > 0 ? remainingBytes / transfer.currentSpeed : 0;
-
-      if (this.callbacks.onTransferProgress) {
-        this.callbacks.onTransferProgress({
-          fileId,
-          name: transfer.meta.name,
-          progress,
-          speed: transfer.currentSpeed,
-          bytesTransferred: transfer.totalReceivedBytes,
-          totalBytes: transfer.meta.size,
-          eta,
-          isSending: false,
-        });
-      }
+    if (!Number.isSafeInteger(chunkIndex) || chunkIndex !== transfer.expectedChunkIndex) {
+      this.abortIncomingTransfer(
+        fileId,
+        `Chunk sequence error (got ${chunkIndex}, expected ${transfer.expectedChunkIndex}).`,
+        true
+      );
+      return;
     }
 
-    if (transfer.receivedCount === transfer.meta.totalChunks) {
-      this.handleIncomingComplete(fileId);
+    if (chunkIndex >= transfer.meta.totalChunks) {
+      this.abortIncomingTransfer(fileId, 'Received extra chunk beyond totalChunks.', true);
+      return;
+    }
+
+    const byteLen = chunkData?.byteLength || 0;
+    if (transfer.bytesTransferred + byteLen > transfer.meta.size) {
+      this.abortIncomingTransfer(fileId, 'Received more bytes than declared file size.', true);
+      return;
+    }
+
+    const isLastChunk = chunkIndex === transfer.meta.totalChunks - 1;
+    if (!isLastChunk && byteLen !== transfer.meta.chunkSize) {
+      this.abortIncomingTransfer(fileId, 'Unexpected intermediate chunk size.', true);
+      return;
+    }
+
+    transfer.expectedChunkIndex += 1;
+    transfer.bytesTransferred += byteLen;
+    transfer.writer.enqueueChunk(chunkData);
+
+    const now = Date.now();
+    const dt = (now - transfer.lastSampleTime) / 1000;
+    if (dt >= 0.25 || transfer.expectedChunkIndex === transfer.meta.totalChunks) {
+      const dBytes = transfer.bytesTransferred - transfer.lastSampleBytes;
+      if (dt > 0) {
+        transfer.speed = dBytes / dt;
+        transfer.lastSampleTime = now;
+        transfer.lastSampleBytes = transfer.bytesTransferred;
+      }
+      const remaining = Math.max(0, transfer.meta.size - transfer.bytesTransferred);
+      transfer.eta = transfer.speed > 0 ? remaining / transfer.speed : 0;
+      this.emitTransferUpdate(transfer, transfer.expectedChunkIndex === transfer.meta.totalChunks);
     }
   }
 
-  handleIncomingComplete(fileId) {
+  async handleIncomingEnd(fileId, endPayload = null) {
     const transfer = this.incomingTransfers.get(fileId);
-    if (!transfer || transfer.completed) return;
-    transfer.completed = true;
+    if (!transfer || transfer.aborted || transfer.completed) return;
 
-    const blob = new Blob(transfer.receivedChunks, { type: transfer.meta.mimeType || 'application/octet-stream' });
-    let previewUrl = null;
-    if (transfer.meta.mimeType?.startsWith('image/')) {
-      previewUrl = URL.createObjectURL(blob);
+    if (endPayload && Number.isSafeInteger(endPayload.totalBytes) && endPayload.totalBytes !== transfer.meta.size) {
+      await this.abortIncomingTransfer(fileId, 'Final byte count mismatch.', true);
+      return;
     }
 
-    if (this.callbacks.onFileReceived) {
-      this.callbacks.onFileReceived({
+    if (transfer.expectedChunkIndex !== transfer.meta.totalChunks || transfer.bytesTransferred !== transfer.meta.size) {
+      await this.abortIncomingTransfer(
         fileId,
-        name: transfer.meta.name,
-        size: transfer.meta.size,
-        mimeType: transfer.meta.mimeType,
-        relativePath: transfer.meta.relativePath,
-        blob,
-        previewUrl,
-        receivedAt: Date.now(),
-      });
+        `Incomplete file received (${transfer.bytesTransferred} / ${transfer.meta.size} bytes).`,
+        true
+      );
+      return;
     }
 
-    // Cleanup transfer state after brief delay
+    transfer.completed = true;
+    transfer.state = TRANSFER_STATES.SAVING;
+    transfer.eta = 0;
+    this.emitTransferUpdate(transfer, true);
+
+    try {
+      const saved = await transfer.writer.finish();
+      if (saved.cleanupTempFile) {
+        this.registerTempCleanup(saved.cleanupTempFile);
+      }
+
+      if (transfer.method === 'p2p') {
+        const channel = this.dataChannels.get(transfer.peerId);
+        this.sendControlMessage(channel, {
+          type: CONTROL_TYPES.ACK_COMPLETE,
+          protocolVersion: PROTOCOL_VERSION,
+          fileId,
+        });
+      }
+
+      transfer.state = TRANSFER_STATES.DONE;
+      this.emitTransferUpdate(transfer, true);
+
+      let previewUrl = null;
+      if (saved.blob && transfer.meta.mimeType?.startsWith('image/')) {
+        previewUrl = URL.createObjectURL(saved.blob);
+      }
+
+      if (this.callbacks.onFileReceived) {
+        this.callbacks.onFileReceived({
+          fileId,
+          name: saved.name,
+          size: transfer.meta.size,
+          mimeType: transfer.meta.mimeType,
+          relativePath: saved.relativePath,
+          savedToDisk: saved.savedToDisk,
+          storageMode: saved.mode,
+          blob: saved.blob,
+          previewUrl,
+          cleanupTempFile: saved.cleanupTempFile,
+          receivedAt: Date.now(),
+        });
+      }
+    } catch (err) {
+      await this.abortIncomingTransfer(fileId, err?.message || 'Failed to save received file.', true);
+      return;
+    }
+
     setTimeout(() => {
       this.incomingTransfers.delete(fileId);
     }, 5000);
   }
 
-  // --- Outgoing File Transfer ---
+  async abortIncomingTransfer(fileId, reason, notifyPeer = true, nextState = TRANSFER_STATES.FAILED) {
+    const transfer = this.incomingTransfers.get(fileId);
+    if (!transfer || transfer.aborted) return;
 
-  async sendFile(file, targetPeerId, relativePath = '') {
-    const fileId = `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+    transfer.aborted = true;
+    transfer.state = nextState;
+    transfer.error = nextState === TRANSFER_STATES.CANCELLED ? '' : reason;
+    this.emitTransferUpdate(transfer, true);
 
-    // Determine whether to use direct WebRTC DataChannel or WebSocket relay
-    const channel = this.dataChannels.get(targetPeerId);
-    const useP2P = channel && channel.readyState === 'open';
-
-    // 64KB for direct P2P (optimal for WebRTC), 256KB for WebSocket relay (low roundtrip overhead)
-    const chunkSize = useP2P ? P2P_CHUNK_SIZE : RELAY_CHUNK_SIZE;
-    const totalChunks = Math.ceil(file.size / chunkSize);
-
-    const fileMeta = {
-      id: fileId,
-      name: file.name,
-      size: file.size,
-      mimeType: file.type || 'application/octet-stream',
-      relativePath: relativePath || file.webkitRelativePath || file.name,
-      totalChunks,
-      chunkSize,
-    };
-
-    this.outgoingTransfers.set(fileId, { isCancelled: false });
-
-    if (this.callbacks.onTransferStart) {
-      this.callbacks.onTransferStart({
+    if (notifyPeer && transfer.method === 'p2p') {
+      const channel = this.dataChannels.get(transfer.peerId);
+      this.sendControlMessage(channel, {
+        type: nextState === TRANSFER_STATES.CANCELLED ? CONTROL_TYPES.CANCEL : CONTROL_TYPES.ERROR,
+        protocolVersion: PROTOCOL_VERSION,
         fileId,
-        name: file.name,
+        reason,
+      });
+    }
+
+    try {
+      await transfer.writer?.abort();
+    } catch {}
+
+    this.incomingTransfers.delete(fileId);
+  }
+
+  // --- Outgoing File Queue & Sender ---
+
+  sendFile(file, targetPeerId, relativePath = '') {
+    if (this.destroyed) {
+      return Promise.resolve();
+    }
+
+    const fileId = createFileId();
+    const sanitized = sanitizeRelativePath(relativePath || file.webkitRelativePath || file.name, file.name);
+
+    return new Promise((resolve) => {
+      const job = {
+        fileId,
+        file,
+        peerId: targetPeerId,
+        name: sanitized.name,
+        relativePath: sanitized.relativePath,
         size: file.size,
-        mimeType: file.type,
-        relativePath: fileMeta.relativePath,
+        mimeType: file.type || 'application/octet-stream',
+        lastModified: file.lastModified || 0,
+        bytesTransferred: 0,
+        speed: 0,
+        eta: 0,
+        state: TRANSFER_STATES.WAITING,
+        error: '',
         isSending: true,
-      });
-    }
+        lastUiEmit: 0,
+        cancelled: false,
+        failed: false,
+        pausedByReceiver: false,
+        waiters: new Set(),
+        resolve,
+      };
 
-    // 1. Send metadata header
-    if (useP2P) {
-      channel.send(JSON.stringify({ type: 'meta', fileMeta }));
-    } else {
-      this.socket.emit('relay-chunk-meta', {
-        targetPeerId,
-        fileMeta: await encryptString(this.cryptoKey, JSON.stringify(fileMeta)),
-      });
-    }
+      this.outgoingTransfers.set(fileId, job);
 
-    // 2. Stream chunks with zero-copy Uint8Array views and continuous flow control
-    let offset = 0;
-    let chunkIndex = 0;
-    let bytesSent = 0;
-    let lastTime = Date.now();
-    let lastBytes = 0;
-    let currentSpeed = 0;
-
-    const fileBuffer = await file.arrayBuffer();
-    const encoder = new TextEncoder();
-    const idBytes = encoder.encode(fileId);
-    const headerLen = 1 + idBytes.length + 4;
-
-    while (offset < file.size) {
-      if (this.outgoingTransfers.get(fileId)?.isCancelled) {
-        console.log(`Transfer ${fileId} cancelled`);
-        return;
+      if (this.callbacks.onTransferStart) {
+        this.callbacks.onTransferStart({
+          fileId,
+          peerId: targetPeerId,
+          name: job.name,
+          relativePath: job.relativePath,
+          size: job.size,
+          totalBytes: job.size,
+          bytesTransferred: 0,
+          progress: 0,
+          speed: 0,
+          eta: 0,
+          state: TRANSFER_STATES.WAITING,
+          error: '',
+          isSending: true,
+        });
       }
 
-      const chunkLength = Math.min(chunkSize, file.size - offset);
+      if (!this.peerSendQueues.has(targetPeerId)) {
+        this.peerSendQueues.set(targetPeerId, { running: false, jobs: [] });
+      }
+      const queue = this.peerSendQueues.get(targetPeerId);
+      queue.jobs.push(job);
+      this.drainPeerQueue(targetPeerId);
+    });
+  }
 
-      if (useP2P) {
-        // High-speed binary packet construction
-        const packet = new Uint8Array(headerLen + chunkLength);
-        const view = new DataView(packet.buffer);
+  async drainPeerQueue(peerId) {
+    const queue = this.peerSendQueues.get(peerId);
+    if (!queue || queue.running) return;
+    queue.running = true;
 
-        view.setUint8(0, idBytes.length);
-        packet.set(idBytes, 1);
-        view.setUint32(1 + idBytes.length, chunkIndex);
-        packet.set(new Uint8Array(fileBuffer, offset, chunkLength), headerLen);
-
-        // Continuous high-throughput flow control: wait only when pipeline is full
-        if (channel.bufferedAmount > BUFFER_THRESHOLD) {
-          await new Promise((resolve) => {
-            channel.onbufferedamountlow = () => {
-              channel.onbufferedamountlow = null;
-              resolve();
-            };
-          });
+    try {
+      while (queue.jobs.length > 0 && !this.destroyed) {
+        const job = queue.jobs.shift();
+        if (job.cancelled || job.failed) {
+          job.resolve();
+          continue;
         }
 
-        channel.send(packet.buffer);
-      } else {
-        // High-speed WebSocket relay: 256KB chunks without blocking delays
-        const chunk = fileBuffer.slice(offset, offset + chunkLength);
+        const channel = this.dataChannels.get(peerId);
+        const useP2P = channel && channel.readyState === 'open';
+        if (useP2P) {
+          await this.sendJobOverP2P(job, channel, this.peerConnections.get(peerId));
+        } else {
+          await this.sendJobOverRelay(job);
+        }
+
+        job.resolve();
+      }
+    } finally {
+      queue.running = false;
+    }
+  }
+
+  wakeWaiters(job, event) {
+    for (const wake of job.waiters) {
+      wake(event);
+    }
+  }
+
+  waitForJobControl(job, predicate, timeoutMs = 0) {
+    if (predicate()) return Promise.resolve();
+    if (job.cancelled || job.failed) {
+      return Promise.reject(new Error(job.error || 'Transfer aborted.'));
+    }
+
+    return new Promise((resolve, reject) => {
+      let timer = null;
+      const onEvent = (evt) => {
+        if (evt?.type === 'abort') {
+          cleanup();
+          reject(new Error(evt.reason || 'Transfer aborted.'));
+          return;
+        }
+        if (predicate()) {
+          cleanup();
+          resolve();
+        }
+      };
+
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+        job.waiters.delete(onEvent);
+      };
+
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          cleanup();
+          reject(new Error('Peer did not respond in time.'));
+        }, timeoutMs);
+      }
+
+      job.waiters.add(onEvent);
+    });
+  }
+
+  waitForBufferedAmountLow(channel, job) {
+    if (channel.bufferedAmount <= SENDER_HIGH_WATER_BYTES) {
+      return Promise.resolve();
+    }
+    if (channel.readyState !== 'open') {
+      return Promise.reject(new Error('Data channel closed.'));
+    }
+    if (job.cancelled || job.failed) {
+      return Promise.reject(new Error(job.error || 'Transfer aborted.'));
+    }
+
+    return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        channel.removeEventListener('bufferedamountlow', onLow);
+        channel.removeEventListener('close', onClose);
+        channel.removeEventListener('error', onClose);
+        job.waiters.delete(onAbort);
+      };
+
+      const onLow = () => {
+        if (channel.bufferedAmount <= SENDER_HIGH_WATER_BYTES) {
+          cleanup();
+          resolve();
+        }
+      };
+
+      const onClose = () => {
+        cleanup();
+        reject(new Error('Data channel closed while draining send buffer.'));
+      };
+
+      const onAbort = (evt) => {
+        if (evt?.type === 'abort') {
+          cleanup();
+          reject(new Error(evt.reason || 'Transfer aborted.'));
+        }
+      };
+
+      channel.addEventListener('bufferedamountlow', onLow);
+      channel.addEventListener('close', onClose);
+      channel.addEventListener('error', onClose);
+      job.waiters.add(onAbort);
+    });
+  }
+
+  async sendJobOverP2P(job, channel, pc) {
+    const { fileId, file } = job;
+
+    try {
+      const { idBytes, payloadSize } = computeChunkSizing(fileId, pc?.sctp?.maxMessageSize);
+      const totalChunks = file.size === 0 ? 0 : Math.ceil(file.size / payloadSize);
+
+      const meta = {
+        protocolVersion: PROTOCOL_VERSION,
+        fileId,
+        name: job.name,
+        relativePath: job.relativePath,
+        size: file.size,
+        mimeType: job.mimeType,
+        lastModified: job.lastModified,
+        chunkSize: payloadSize,
+        totalChunks,
+      };
+
+      job.accepted = false;
+      job.acked = false;
+
+      if (!this.sendControlMessage(channel, { type: CONTROL_TYPES.OFFER, ...meta })) {
+        throw new Error('Data channel is not open.');
+      }
+
+      // Wait for receiver's accept (or reject) before reading/sending any file bytes
+      await this.waitForJobControl(job, () => job.accepted, HANDSHAKE_TIMEOUT_MS);
+
+      if (job.cancelled || job.failed) return;
+      if (!this.sendControlMessage(channel, { type: CONTROL_TYPES.FILE_START, ...meta })) {
+        throw new Error('Data channel closed before file-start.');
+      }
+
+      job.state = TRANSFER_STATES.SENDING;
+      job.startTime = Date.now();
+      job.lastSampleTime = Date.now();
+      job.lastSampleBytes = 0;
+      this.emitTransferUpdate(job, true);
+
+      try {
+        channel.bufferedAmountLowThreshold = SENDER_LOW_WATER_BYTES;
+      } catch {}
+
+      let offset = 0;
+      let chunkIndex = 0;
+
+      while (chunkIndex < totalChunks) {
+        if (job.cancelled || job.failed) return;
+
+        if (job.pausedByReceiver) {
+          await this.waitForJobControl(job, () => !job.pausedByReceiver);
+        }
+
+        if (channel.bufferedAmount > SENDER_HIGH_WATER_BYTES) {
+          await this.waitForBufferedAmountLow(channel, job);
+        }
+
+        if (job.cancelled || job.failed) return;
+        if (channel.readyState !== 'open') {
+          throw new Error('Data channel closed during transfer.');
+        }
+
+        const end = Math.min(offset + payloadSize, file.size);
+        const expectedLen = end - offset;
+
+        let sliceBuf;
+        try {
+          sliceBuf = await file.slice(offset, end).arrayBuffer();
+        } catch {
+          throw new Error('Source file could not be read (moved or deleted).');
+        }
+
+        if (sliceBuf.byteLength !== expectedLen) {
+          throw new Error('Source file changed size while sending.');
+        }
+
+        if (job.cancelled || job.failed) return;
+        if (channel.readyState !== 'open') {
+          throw new Error('Data channel closed during transfer.');
+        }
+
+        const frame = encodeChunkFrame(idBytes, chunkIndex, sliceBuf);
+        channel.send(frame);
+
+        offset = end;
+        chunkIndex += 1;
+        job.bytesTransferred = offset;
+
+        const now = Date.now();
+        const dt = (now - job.lastSampleTime) / 1000;
+        if (dt >= 0.25 || chunkIndex === totalChunks) {
+          const dBytes = job.bytesTransferred - job.lastSampleBytes;
+          if (dt > 0) {
+            job.speed = dBytes / dt;
+            job.lastSampleTime = now;
+            job.lastSampleBytes = job.bytesTransferred;
+          }
+          const remaining = Math.max(0, file.size - job.bytesTransferred);
+          job.eta = job.speed > 0 ? remaining / job.speed : 0;
+          this.emitTransferUpdate(job, chunkIndex === totalChunks);
+        }
+      }
+
+      if (job.cancelled || job.failed) return;
+      if (!this.sendControlMessage(channel, {
+        type: CONTROL_TYPES.FILE_END,
+        protocolVersion: PROTOCOL_VERSION,
+        fileId,
+        totalChunks,
+        totalBytes: file.size,
+      })) {
+        throw new Error('Data channel closed before file-end.');
+      }
+
+      job.state = TRANSFER_STATES.SAVING;
+      job.eta = 0;
+      this.emitTransferUpdate(job, true);
+
+      // Sender marks done ONLY after receiver sends ack-complete
+      await this.waitForJobControl(job, () => job.acked, HANDSHAKE_TIMEOUT_MS);
+
+      if (job.cancelled || job.failed) return;
+      job.state = TRANSFER_STATES.DONE;
+      this.emitTransferUpdate(job, true);
+      this.callbacks.onTransferComplete?.({ fileId, name: job.name, isSending: true });
+    } catch (err) {
+      if (!job.cancelled) {
+        job.failed = true;
+        job.state = TRANSFER_STATES.FAILED;
+        job.error = err?.message || 'File transfer failed.';
+        this.emitTransferUpdate(job, true);
+        this.sendControlMessage(channel, {
+          type: CONTROL_TYPES.ERROR,
+          protocolVersion: PROTOCOL_VERSION,
+          fileId,
+          reason: job.error,
+        });
+      }
+    } finally {
+      setTimeout(() => {
+        this.outgoingTransfers.delete(fileId);
+      }, 5000);
+    }
+  }
+
+  async sendJobOverRelay(job) {
+    const { fileId, file, peerId } = job;
+    try {
+      const chunkSize = RELAY_CHUNK_BYTES;
+      const totalChunks = file.size === 0 ? 0 : Math.ceil(file.size / chunkSize);
+
+      const fileMeta = {
+        protocolVersion: PROTOCOL_VERSION,
+        fileId,
+        name: job.name,
+        relativePath: job.relativePath,
+        size: file.size,
+        mimeType: job.mimeType,
+        lastModified: job.lastModified,
+        chunkSize,
+        totalChunks,
+      };
+
+      this.socket.emit('relay-chunk-meta', {
+        targetPeerId: peerId,
+        fileMeta: await encryptString(this.cryptoKey, JSON.stringify(fileMeta)),
+      });
+
+      job.state = TRANSFER_STATES.SENDING;
+      job.startTime = Date.now();
+      job.lastSampleTime = Date.now();
+      job.lastSampleBytes = 0;
+      this.emitTransferUpdate(job, true);
+
+      let offset = 0;
+      let chunkIndex = 0;
+
+      while (chunkIndex < totalChunks) {
+        if (job.cancelled || job.failed) return;
+        if (!this.socket?.connected) {
+          throw new Error('Relay socket disconnected.');
+        }
+
+        const end = Math.min(offset + chunkSize, file.size);
+        const expectedLen = end - offset;
+
+        let sliceBuf;
+        try {
+          sliceBuf = await file.slice(offset, end).arrayBuffer();
+        } catch {
+          throw new Error('Source file could not be read.');
+        }
+        if (sliceBuf.byteLength !== expectedLen) {
+          throw new Error('Source file changed size while sending.');
+        }
+
         this.socket.emit('relay-chunk-data', {
-          targetPeerId,
+          targetPeerId: peerId,
           fileId,
           chunkIndex,
           totalChunks,
-          data: await encryptBytes(this.cryptoKey, chunk),
+          data: await encryptBytes(this.cryptoKey, sliceBuf),
         });
 
-        // Yield only briefly every 16 chunks (4MB transferred)
-        if (chunkIndex % 16 === 0) {
-          await new Promise((r) => setTimeout(r, 0));
+        offset = end;
+        chunkIndex += 1;
+        job.bytesTransferred = offset;
+
+        const now = Date.now();
+        const dt = (now - job.lastSampleTime) / 1000;
+        if (dt >= 0.25 || chunkIndex === totalChunks) {
+          const dBytes = job.bytesTransferred - job.lastSampleBytes;
+          if (dt > 0) {
+            job.speed = dBytes / dt;
+            job.lastSampleTime = now;
+            job.lastSampleBytes = job.bytesTransferred;
+          }
+          const remaining = Math.max(0, file.size - job.bytesTransferred);
+          job.eta = job.speed > 0 ? remaining / job.speed : 0;
+          this.emitTransferUpdate(job, chunkIndex === totalChunks);
         }
+
+        // Yield to event loop without busy loop or fixed-delay sleep
+        await Promise.resolve();
       }
 
-      offset += chunkLength;
-      chunkIndex += 1;
-      bytesSent += chunkLength;
-
-      const now = Date.now();
-      const timeDiff = (now - lastTime) / 1000;
-      if (timeDiff >= 0.3 || bytesSent === file.size) {
-        const bytesDiff = bytesSent - lastBytes;
-        currentSpeed = bytesDiff / (timeDiff || 0.001);
-        lastTime = now;
-        lastBytes = bytesSent;
-
-        const progress = Math.min(100, Math.round((bytesSent / file.size) * 100));
-        const remainingBytes = file.size - bytesSent;
-        const eta = currentSpeed > 0 ? remainingBytes / currentSpeed : 0;
-
-        if (this.callbacks.onTransferProgress) {
-          this.callbacks.onTransferProgress({
-            fileId,
-            name: file.name,
-            progress,
-            speed: currentSpeed,
-            bytesTransferred: bytesSent,
-            totalBytes: file.size,
-            eta,
-            isSending: true,
-          });
-        }
-      }
-    }
-
-    // 3. Send complete signal
-    if (useP2P) {
-      channel.send(JSON.stringify({ type: 'complete', fileId }));
-    } else {
+      if (job.cancelled || job.failed) return;
       this.socket.emit('relay-chunk-complete', {
-        targetPeerId,
+        targetPeerId: peerId,
         fileId,
       });
+
+      job.state = TRANSFER_STATES.DONE;
+      job.eta = 0;
+      this.emitTransferUpdate(job, true);
+      this.callbacks.onTransferComplete?.({ fileId, name: job.name, isSending: true });
+    } catch (err) {
+      if (!job.cancelled) {
+        job.failed = true;
+        job.state = TRANSFER_STATES.FAILED;
+        job.error = err?.message || 'Relay transfer failed.';
+        this.emitTransferUpdate(job, true);
+      }
+    } finally {
+      setTimeout(() => {
+        this.outgoingTransfers.delete(fileId);
+      }, 5000);
+    }
+  }
+
+  handleSenderControl(payload) {
+    const job = this.outgoingTransfers.get(payload?.fileId);
+    if (!job) return;
+
+    if (payload.type === CONTROL_TYPES.ACCEPT) {
+      job.accepted = true;
+      this.wakeWaiters(job, { type: 'accept' });
+    } else if (payload.type === CONTROL_TYPES.REJECT) {
+      job.failed = true;
+      job.state = TRANSFER_STATES.FAILED;
+      job.error = payload.reason || 'Receiver rejected this file.';
+      this.emitTransferUpdate(job, true);
+      this.wakeWaiters(job, { type: 'abort', reason: job.error });
+    } else if (payload.type === CONTROL_TYPES.ACK_COMPLETE) {
+      job.acked = true;
+      this.wakeWaiters(job, { type: 'ack' });
+    } else if (payload.type === CONTROL_TYPES.PAUSE) {
+      job.pausedByReceiver = true;
+    } else if (payload.type === CONTROL_TYPES.RESUME) {
+      job.pausedByReceiver = false;
+      this.wakeWaiters(job, { type: 'resume' });
+    }
+  }
+
+  handleRemoteCancel(fileId) {
+    const outgoing = this.outgoingTransfers.get(fileId);
+    if (outgoing && !outgoing.cancelled && !outgoing.failed && outgoing.state !== TRANSFER_STATES.DONE) {
+      outgoing.cancelled = true;
+      outgoing.state = TRANSFER_STATES.CANCELLED;
+      this.emitTransferUpdate(outgoing, true);
+      this.wakeWaiters(outgoing, { type: 'abort', reason: 'Cancelled by receiver.' });
     }
 
-    if (this.callbacks.onTransferComplete) {
-      this.callbacks.onTransferComplete({ fileId, name: file.name, isSending: true });
+    const incoming = this.incomingTransfers.get(fileId);
+    if (incoming && !incoming.aborted && !incoming.completed) {
+      this.abortIncomingTransfer(fileId, 'Cancelled by sender.', false, TRANSFER_STATES.CANCELLED);
+    }
+  }
+
+  handleRemoteError(fileId, reason) {
+    const outgoing = this.outgoingTransfers.get(fileId);
+    if (outgoing && !outgoing.cancelled && !outgoing.failed && outgoing.state !== TRANSFER_STATES.DONE) {
+      outgoing.failed = true;
+      outgoing.state = TRANSFER_STATES.FAILED;
+      outgoing.error = reason || 'Transfer failed on receiver.';
+      this.emitTransferUpdate(outgoing, true);
+      this.wakeWaiters(outgoing, { type: 'abort', reason: outgoing.error });
     }
 
-    setTimeout(() => {
-      this.outgoingTransfers.delete(fileId);
-    }, 5000);
+    const incoming = this.incomingTransfers.get(fileId);
+    if (incoming && !incoming.aborted && !incoming.completed) {
+      this.abortIncomingTransfer(fileId, reason || 'Transfer failed on sender.', false, TRANSFER_STATES.FAILED);
+    }
+  }
+
+  failTransfersForPeer(peerId, reason) {
+    for (const [, job] of this.outgoingTransfers) {
+      if (job.peerId === peerId && !job.cancelled && !job.failed && job.state !== TRANSFER_STATES.DONE) {
+        job.failed = true;
+        job.state = TRANSFER_STATES.FAILED;
+        job.error = reason;
+        this.emitTransferUpdate(job, true);
+        this.wakeWaiters(job, { type: 'abort', reason });
+      }
+    }
+
+    for (const [fileId, transfer] of this.incomingTransfers) {
+      if (transfer.peerId === peerId && !transfer.aborted && !transfer.completed) {
+        this.abortIncomingTransfer(fileId, reason, false, TRANSFER_STATES.FAILED);
+      }
+    }
   }
 
   cancelTransfer(fileId) {
     const outgoing = this.outgoingTransfers.get(fileId);
-    if (outgoing) {
-      outgoing.isCancelled = true;
+    if (outgoing && !outgoing.cancelled && outgoing.state !== TRANSFER_STATES.DONE) {
+      outgoing.cancelled = true;
+      outgoing.state = TRANSFER_STATES.CANCELLED;
+      this.emitTransferUpdate(outgoing, true);
+      this.wakeWaiters(outgoing, { type: 'abort', reason: 'Cancelled by sender.' });
+
+      const channel = this.dataChannels.get(outgoing.peerId);
+      this.sendControlMessage(channel, {
+        type: CONTROL_TYPES.CANCEL,
+        protocolVersion: PROTOCOL_VERSION,
+        fileId,
+      });
+    }
+
+    const incoming = this.incomingTransfers.get(fileId);
+    if (incoming && !incoming.aborted && !incoming.completed) {
+      this.abortIncomingTransfer(fileId, 'Cancelled by receiver.', true, TRANSFER_STATES.CANCELLED);
     }
   }
 
   destroy() {
+    this.destroyed = true;
     this.stopLocalMedia();
+
+    for (const [, job] of this.outgoingTransfers) {
+      if (!job.cancelled && !job.failed && job.state !== TRANSFER_STATES.DONE) {
+        job.cancelled = true;
+        job.state = TRANSFER_STATES.CANCELLED;
+        this.wakeWaiters(job, { type: 'abort', reason: 'Session closed.' });
+        const channel = this.dataChannels.get(job.peerId);
+        this.sendControlMessage(channel, {
+          type: CONTROL_TYPES.CANCEL,
+          protocolVersion: PROTOCOL_VERSION,
+          fileId: job.fileId,
+        });
+      }
+    }
+
+    for (const [fileId] of this.incomingTransfers) {
+      this.abortIncomingTransfer(fileId, 'Session closed.', true, TRANSFER_STATES.CANCELLED);
+    }
+
     for (const [peerId] of this.peerConnections) {
       this.cleanupPeer(peerId);
     }
@@ -844,5 +1577,8 @@ export class TransferManager {
     this.dataChannels.clear();
     this.incomingTransfers.clear();
     this.outgoingTransfers.clear();
+    this.peerSendQueues.clear();
+
+    this.cleanupOpfsTempFiles().catch(() => {});
   }
 }

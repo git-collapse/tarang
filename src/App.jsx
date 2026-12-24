@@ -7,7 +7,7 @@ import QRCodeModal from './components/QRCodeModal';
 
 import { getDeviceInfo } from './utils/device';
 import { TransferManager } from './utils/transferManager';
-import { createZipFromFiles, triggerDownload, supportsDirectorySave, writeFileToDirectory } from './utils/zip';
+import { createZipFromFiles, triggerDownload, supportsDirectorySave } from './utils/zip';
 import { deriveRoomKey, encryptString, decryptString, hashPin } from './utils/crypto';
 
 export default function App() {
@@ -70,6 +70,7 @@ export default function App() {
       const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
       saveDirectoryHandleRef.current = handle;
       setSaveDirectoryName(handle.name || 'Selected Folder');
+      transferManagerRef.current?.setSaveDirectoryHandle(handle);
     } catch (err) {
       if (err.name !== 'AbortError') {
         console.warn('Directory pick error:', err);
@@ -80,6 +81,7 @@ export default function App() {
   const handleClearSaveDirectory = () => {
     saveDirectoryHandleRef.current = null;
     setSaveDirectoryName('');
+    transferManagerRef.current?.setSaveDirectoryHandle(null);
   };
 
   const transferManagerRef = useRef(null);
@@ -273,49 +275,58 @@ export default function App() {
         onTransferStart: (item) => {
           setActiveTransfers((prev) => [
             ...prev.filter((t) => t.fileId !== item.fileId),
-            { ...item, progress: 0, speed: 0, bytesTransferred: 0, totalBytes: item.size, eta: 0 },
+            item,
           ]);
         },
         onTransferProgress: (progressData) => {
-          setActiveTransfers((prev) =>
-            prev.map((t) => (t.fileId === progressData.fileId ? { ...t, ...progressData } : t))
-          );
+          setActiveTransfers((prev) => {
+            const exists = prev.some((t) => t.fileId === progressData.fileId);
+            if (!exists) return [...prev, progressData];
+            return prev.map((t) => (t.fileId === progressData.fileId ? { ...t, ...progressData } : t));
+          });
         },
         onTransferComplete: ({ fileId }) => {
-          setActiveTransfers((prev) => prev.filter((t) => t.fileId !== fileId));
+          setActiveTransfers((prev) =>
+            prev.map((t) =>
+              t.fileId === fileId ? { ...t, state: 'done', progress: 100, eta: 0 } : t
+            )
+          );
         },
         onFileReceived: async (fileItem) => {
-          setActiveTransfers((prev) => prev.filter((t) => t.fileId !== fileItem.fileId));
-          setReceivedFiles((prev) => [fileItem, ...prev]);
+          setActiveTransfers((prev) =>
+            prev.map((t) =>
+              t.fileId === fileItem.fileId ? { ...t, state: 'done', progress: 100, eta: 0 } : t
+            )
+          );
 
-          if (autoDownloadRef.current && fileItem?.blob) {
-            // If user picked a destination folder on their system, write directly & silently into it (no download bars!)
-            if (saveDirectoryHandleRef.current) {
-              try {
-                await writeFileToDirectory(
-                  saveDirectoryHandleRef.current,
-                  fileItem.relativePath || fileItem.name,
-                  fileItem.blob
-                );
-                return;
-              } catch (err) {
-                console.warn('Direct folder write error, falling back to browser download:', err);
-              }
-            }
+          // Avoid pinning large OPFS/FSA files in memory once auto-downloaded or saved directly
+          let storedEntry = fileItem;
 
-            // Standard browser direct download fallback
+          if (fileItem.savedToDisk) {
+            // Already streamed directly into the chosen File System Access API directory
+            storedEntry = { ...fileItem, blob: null };
+          } else if (autoDownloadRef.current && fileItem?.blob) {
             try {
               triggerDownload(fileItem.blob, fileItem.name);
+              if (fileItem.cleanupTempFile) {
+                setTimeout(() => {
+                  fileItem.cleanupTempFile?.();
+                }, 15000);
+                storedEntry = { ...fileItem, blob: null };
+              }
             } catch (err) {
               console.warn('Auto-download error:', err);
             }
           }
+
+          setReceivedFiles((prev) => [storedEntry, ...prev]);
         },
       },
       {
         iceServers: iceServersRef.current,
         iceTransportPolicy: iceTransportPolicyRef.current,
         cryptoKey: cryptoKeyRef.current,
+        saveDirectoryHandle: saveDirectoryHandleRef.current,
       }
     );
 
@@ -382,7 +393,22 @@ export default function App() {
       setRemoteStreams((prev) => prev.filter((r) => r.peerId !== fromPeerId));
     });
 
+    // Emit join-room only after room listeners (including 'room-joined') are attached.
+    if (socket.connected) {
+      socket.emit('join-room', {
+        roomId: roomCode,
+        deviceMeta: deviceInfoRef.current,
+        pinHash: pinHashRef.current,
+      });
+    }
+
+    const handlePageHide = () => {
+      manager.destroy();
+    };
+    window.addEventListener('pagehide', handlePageHide);
+
     return () => {
+      window.removeEventListener('pagehide', handlePageHide);
       socket.off('room-joined');
       socket.off('peer-joined');
       socket.off('peer-left');
@@ -399,20 +425,18 @@ export default function App() {
     const cleanCode = String(code).replace(/[^A-Za-z0-9]/g, '').toUpperCase();
     if (!cleanCode) return;
     const cleanPin = (pin || '').trim();
-    setRoomPin(cleanPin);
-    setRoomCode(cleanCode);
+
+    if (roomCodeRef.current && roomCodeRef.current !== cleanCode) {
+      socket.emit('leave-room');
+    }
 
     // Clean address bar so refreshing the page starts fresh on Lobby with new code!
     window.history.replaceState({}, '', window.location.pathname);
 
     const ph = await hashPin(cleanPin);
     pinHashRef.current = ph;
-
-    socket.emit('join-room', {
-      roomId: cleanCode,
-      deviceMeta: deviceInfo,
-      pinHash: ph,
-    });
+    setRoomPin(cleanPin);
+    setRoomCode(cleanCode);
   };
 
   // Generate 6-digit formatted room code (e.g. 842194)
@@ -514,7 +538,7 @@ export default function App() {
     }
   };
 
-  // Send Files to all connected peers
+  // Queue files to all connected peers (TransferManager sends one at a time per peer)
   const handleSendFiles = async (files) => {
     if (!transferManagerRef.current) return;
     if (peers.length === 0) {
@@ -522,17 +546,35 @@ export default function App() {
       return;
     }
 
+    const jobs = [];
     for (const file of files) {
       for (const peer of peers) {
-        await transferManagerRef.current.sendFile(file, peer.id, file.customPath || file.webkitRelativePath);
+        jobs.push(
+          transferManagerRef.current.sendFile(
+            file,
+            peer.id,
+            file.customPath || file.webkitRelativePath
+          )
+        );
       }
     }
+    await Promise.all(jobs);
   };
 
-  // Cancel in-flight transfer
+  // Cancel in-flight transfer (or dismiss a finished/failed row)
   const handleCancelTransfer = (fileId) => {
+    const current = activeTransfers.find((t) => t.fileId === fileId);
+    if (current && ['done', 'cancelled', 'failed'].includes(current.state)) {
+      setActiveTransfers((prev) => prev.filter((t) => t.fileId !== fileId));
+      return;
+    }
     transferManagerRef.current?.cancelTransfer(fileId);
-    setActiveTransfers((prev) => prev.filter((t) => t.fileId !== fileId));
+  };
+
+  const handleClearFinishedTransfers = () => {
+    setActiveTransfers((prev) =>
+      prev.filter((t) => !['done', 'cancelled', 'failed'].includes(t.state))
+    );
   };
 
   // Real-time Text synchronization (payload end-to-end encrypted)
@@ -570,10 +612,11 @@ export default function App() {
     }
   };
 
-  // Download all received files as a single ZIP
+  // Download all received files still holding a Blob/File handle as a single ZIP
   const handleDownloadAllZip = async () => {
-    if (receivedFiles.length === 0) return;
-    const items = receivedFiles.map((f) => ({
+    const downloadable = receivedFiles.filter((f) => Boolean(f.blob));
+    if (downloadable.length === 0) return;
+    const items = downloadable.map((f) => ({
       name: f.name,
       path: f.relativePath || f.name,
       blob: f.blob,
@@ -627,6 +670,7 @@ export default function App() {
             activeTransfers={activeTransfers}
             receivedFiles={receivedFiles}
             onCancelTransfer={handleCancelTransfer}
+            onClearFinishedTransfers={handleClearFinishedTransfers}
             syncedText={syncedText}
             onTextChange={handleTextChange}
             messages={messages}
