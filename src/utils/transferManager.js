@@ -12,17 +12,11 @@ const RELAY_CHUNK_SIZE = 256 * 1024;   // 256 KB for WebSocket relay (4x fewer r
 const BUFFER_THRESHOLD = 2 * 1024 * 1024; // 2MB pipeline buffer (keeps WebRTC pipeline saturated at multi-MB/s)
 const BUFFER_LOW_THRESHOLD = 512 * 1024;  // 512KB wake-up threshold
 
-// STUN finds your public address; TURN relays media when direct P2P is blocked
-// (symmetric NAT, strict firewalls). The TURN entries below are the free public
-// Open Relay Project servers — fine for demos. For production reliability set
-// TURN_URL / TURN_USERNAME / TURN_CREDENTIAL on the server and the client will
-// fetch them from /api/ice (see App.jsx) and pass them in here.
+// STUN-only frontend fallback; TURN credentials are issued dynamically from
+// /api/ice-servers and never hardcoded in client code.
 export const DEFAULT_ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
-  { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
-  { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
 ];
 
 export class TransferManager {
@@ -31,11 +25,14 @@ export class TransferManager {
     this.localPeerId = localPeerId;
     this.callbacks = callbacks;
     this.iceServers = options.iceServers?.length ? options.iceServers : DEFAULT_ICE_SERVERS;
+    this.iceTransportPolicy = options.iceTransportPolicy === 'relay' ? 'relay' : 'all';
 
     // peerId -> RTCPeerConnection
     this.peerConnections = new Map();
     // peerId -> RTCDataChannel
     this.dataChannels = new Map();
+    // peerId -> 'direct' | 'relayed' (detected from WebRTC ICE candidate-pair stats)
+    this.peerTransportModes = new Map();
     // peerId -> array of queued ICE candidates before remote description is set
     this.queuedCandidates = new Map();
     // Perfect-negotiation bookkeeping (supports mid-call renegotiation for media)
@@ -86,6 +83,12 @@ export class TransferManager {
     this.cryptoKey = key || null;
   }
 
+  setIceServers(iceServers) {
+    if (Array.isArray(iceServers) && iceServers.length > 0) {
+      this.iceServers = iceServers;
+    }
+  }
+
   // --- WebRTC Connection Management ---
 
   createPeerConnection(targetPeerId, isInitiator) {
@@ -93,7 +96,10 @@ export class TransferManager {
       return this.peerConnections.get(targetPeerId);
     }
 
-    const pc = new RTCPeerConnection({ iceServers: this.iceServers });
+    const pc = new RTCPeerConnection({
+      iceServers: this.iceServers,
+      iceTransportPolicy: this.iceTransportPolicy,
+    });
     this.peerConnections.set(targetPeerId, pc);
     this.makingOffer.set(targetPeerId, false);
     // The side that did NOT initiate is "polite": on a signaling collision it
@@ -156,6 +162,7 @@ export class TransferManager {
     pc.onconnectionstatechange = () => {
       const state = pc.connectionState;
       if (state === 'connected') {
+        this.refreshPeerTransportMode(targetPeerId, pc);
         if (this.callbacks.onPeerConnected) {
           this.callbacks.onPeerConnected(targetPeerId);
         }
@@ -166,6 +173,12 @@ export class TransferManager {
         this.cleanupPeer(targetPeerId);
       }
       this.updateMode();
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+        this.refreshPeerTransportMode(targetPeerId, pc);
+      }
     };
 
     // If a call is already in progress, share our media with the new peer too.
@@ -200,6 +213,7 @@ export class TransferManager {
 
     channel.onopen = () => {
       console.log(`[P2P] WebRTC DataChannel open with peer: ${peerId}`);
+      this.refreshPeerTransportMode(peerId, this.peerConnections.get(peerId));
       if (this.callbacks.onChannelOpen) {
         this.callbacks.onChannelOpen(peerId);
       }
@@ -301,20 +315,60 @@ export class TransferManager {
       } catch {}
       this.peerConnections.delete(peerId);
     }
+    this.peerTransportModes.delete(peerId);
     this.queuedCandidates.delete(peerId);
     this.makingOffer.delete(peerId);
     this.politeFlags.delete(peerId);
     this.updateMode();
   }
 
-  // --- Connection mode (direct P2P vs relay fallback) for the UI badge ---
+  // Inspect selected ICE candidate pair to distinguish Direct P2P vs TURN Relayed.
+  async refreshPeerTransportMode(peerId, pc) {
+    if (!pc || typeof pc.getStats !== 'function') return;
+    try {
+      const stats = await pc.getStats();
+      let selectedPair = null;
+
+      for (const report of stats.values()) {
+        if (report.type === 'transport' && report.selectedCandidatePairId) {
+          selectedPair = stats.get(report.selectedCandidatePairId) || null;
+          break;
+        }
+      }
+
+      if (!selectedPair) {
+        for (const report of stats.values()) {
+          if (report.type === 'candidate-pair' && report.state === 'succeeded') {
+            selectedPair = report;
+            if (report.nominated) break;
+          }
+        }
+      }
+
+      if (!selectedPair) return;
+
+      const local = stats.get(selectedPair.localCandidateId);
+      const remote = stats.get(selectedPair.remoteCandidateId);
+      const isRelayed = local?.candidateType === 'relay' || remote?.candidateType === 'relay';
+
+      this.peerTransportModes.set(peerId, isRelayed ? 'relayed' : 'direct');
+      this.updateMode();
+    } catch {
+      // Ignore stats errors on closing connections
+    }
+  }
+
+  // --- Connection mode (direct P2P vs TURN/server relayed fallback) for the UI badge ---
 
   updateMode() {
     let anyOpen = false;
-    for (const [, channel] of this.dataChannels) {
+    let anyRelayed = false;
+    for (const [peerId, channel] of this.dataChannels) {
       if (channel.readyState === 'open') {
         anyOpen = true;
-        break;
+        if (this.peerTransportModes.get(peerId) === 'relayed') {
+          anyRelayed = true;
+        }
       }
     }
 
@@ -326,15 +380,13 @@ export class TransferManager {
       }
     }
 
-    // Direct if a DataChannel is open; relay if the connection died but peers
-    // remain (files still flow through the Socket.IO relay); else connecting.
     let mode;
     if (anyOpen) {
-      mode = 'direct';
+      mode = anyRelayed ? 'relayed' : 'direct';
     } else if (this.peerConnections.size === 0) {
       mode = 'idle';
     } else if (anyFailed) {
-      mode = 'relay';
+      mode = 'relayed';
     } else {
       mode = 'connecting';
     }

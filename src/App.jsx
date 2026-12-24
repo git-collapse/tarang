@@ -84,6 +84,13 @@ export default function App() {
 
   const transferManagerRef = useRef(null);
   const iceServersRef = useRef(null);
+  const iceServersPromiseRef = useRef(null);
+  const iceTransportPolicyRef = useRef(
+    typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).get('iceTransportPolicy') === 'relay'
+      ? 'relay'
+      : 'all'
+  );
   const cryptoKeyRef = useRef(null);
   const pinHashRef = useRef('');
 
@@ -116,11 +123,12 @@ export default function App() {
       })
       .catch(() => {});
 
-    fetch('/api/ice')
-      .then((res) => res.json())
+    iceServersPromiseRef.current = fetch('/api/ice-servers')
+      .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (data?.iceServers?.length) {
           iceServersRef.current = data.iceServers;
+          transferManagerRef.current?.setIceServers(data.iceServers);
         }
       })
       .catch(() => {});
@@ -304,7 +312,11 @@ export default function App() {
           }
         },
       },
-      { iceServers: iceServersRef.current, cryptoKey: cryptoKeyRef.current }
+      {
+        iceServers: iceServersRef.current,
+        iceTransportPolicy: iceTransportPolicyRef.current,
+        cryptoKey: cryptoKeyRef.current,
+      }
     );
 
     transferManagerRef.current = manager;
@@ -312,8 +324,10 @@ export default function App() {
     if (cryptoKeyRef.current) manager.setCryptoKey(cryptoKeyRef.current);
 
     // Socket Room Listeners
-    socket.on('room-joined', ({ peers: existingPeers }) => {
+    socket.on('room-joined', async ({ peers: existingPeers }) => {
       setPeers(existingPeers);
+      await iceServersPromiseRef.current;
+      if (iceServersRef.current) manager.setIceServers(iceServersRef.current);
       // Wait for existing peers to send WebRTC offer, or initiate if peer has lower id
       existingPeers.forEach((p) => {
         if (socket.id > p.id) {
@@ -322,8 +336,10 @@ export default function App() {
       });
     });
 
-    socket.on('peer-joined', ({ peer }) => {
+    socket.on('peer-joined', async ({ peer }) => {
       setPeers((prev) => [...prev.filter((p) => p.id !== peer.id), peer]);
+      await iceServersPromiseRef.current;
+      if (iceServersRef.current) manager.setIceServers(iceServersRef.current);
       if (socket.id > peer.id) {
         manager.connectToPeer(peer.id);
       }

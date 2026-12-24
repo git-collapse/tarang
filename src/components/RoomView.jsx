@@ -343,28 +343,28 @@ export default function RoomView({
             </span>
           </div>
 
-          {/* Connection mode badge: direct P2P vs relay fallback */}
+          {/* Connection mode badge: Direct P2P vs Relayed (TURN / server fallback) */}
           {peers.length > 0 && (
             <div
               title={
                 connectionMode === 'direct'
-                  ? 'Encrypted direct peer-to-peer connection (fastest, nothing passes through the server)'
-                  : connectionMode === 'relay'
-                  ? 'Direct connection blocked by your network — transferring via the secure server relay'
+                  ? 'Direct peer-to-peer connection (fastest, nothing passes through a relay)'
+                  : connectionMode === 'relayed' || connectionMode === 'relay'
+                  ? 'Direct connection blocked by your network — transferring via TURN/server relay'
                   : 'Establishing the best connection…'
               }
               className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border ${
                 connectionMode === 'direct'
                   ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border-emerald-200/60 dark:border-emerald-900/50'
-                  : connectionMode === 'relay'
+                  : connectionMode === 'relayed' || connectionMode === 'relay'
                   ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-400 border-amber-200/60 dark:border-amber-900/50'
                   : 'bg-zinc-100 dark:bg-zinc-800/80 text-zinc-500 border-zinc-200/60 dark:border-zinc-700/60'
               }`}
             >
               {connectionMode === 'direct' ? (
-                <><Zap className="w-3 h-3" /><span>Direct P2P</span></>
-              ) : connectionMode === 'relay' ? (
-                <><Cloud className="w-3 h-3" /><span>Relay</span></>
+                <><Zap className="w-3 h-3" /><span>Direct</span></>
+              ) : connectionMode === 'relayed' || connectionMode === 'relay' ? (
+                <><Cloud className="w-3 h-3" /><span>Relayed</span></>
               ) : (
                 <><Loader2 className="w-3 h-3 animate-spin" /><span>Connecting</span></>
               )}
